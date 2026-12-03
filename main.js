@@ -1,0 +1,1005 @@
+/* ==========================================================================
+ * ŠTRBINA // GPX v2 — Hlavný modul aplikácie (Zero-Build ES Moduly)
+ * ========================================================================== */
+
+import { ASPECTS, DEFAULT_PALETTES, clamp, lerp, rgbToHex, debounce, slugify } from './core/utils.js';
+import { bus, EVENTS } from './core/events.js';
+import { registry } from './core/registry.js';
+import { saveStoredTracks, loadStoredTracks, clearStoredTracks, savePrefs, loadPrefs } from './core/persistence.js';
+import { gpxStore, parseGpxXml, buildFullTrack } from './core/gpx-store.js';
+import { layerStack, BLEND_MODES, LAYER_TYPE_META } from './core/layer-stack.js';
+import { stepSlitSimulation, updateBladeEdgeMask } from './core/slit-engine.js';
+import { getScannerMaxCursor } from './core/slit-geometry.js';
+import { Compositor, getExportDimensions } from './core/compositor.js';
+import { buildSchemaControls } from './core/ui-builder.js';
+
+import { register as regImpasto } from './modules/brushes/impasto.js';
+import { register as regStretch } from './modules/brushes/stretch.js';
+import { register as regToner } from './modules/brushes/toner.js';
+import { register as regMagnet } from './modules/brushes/magnet.js';
+import { register as regWetInk } from './modules/brushes/wet-ink.js';
+import { register as regAngledLinear } from './modules/scanners/angled-linear.js';
+import { register as regNormalArc } from './modules/scanners/normal-arc.js';
+import { register as regTerrain, terrainLayerPlugin } from './modules/layers/terrain-layer.js';
+
+regImpasto(registry); regStretch(registry); regToner(registry);
+regMagnet(registry); regWetInk(registry);
+regAngledLinear(registry); regNormalArc(registry);
+regTerrain(registry);
+
+const app = {
+  aspect: 'b1-portrait', exportPreset: 'b1-150', liveSlice: true, liveSliceFrac: 0.24,
+  isPlaying: false, isFinished: false, isInstantRendering: false, isExporting: false, cancelExportFlag: false,
+  viewZoom: 1.0, viewPanX: 0, viewPanY: 0,
+  live: { dirText: '↓ NADOL', isReversed: false, km: 0, totalKm: 0, speed: 0, grade: 0, ele: 0, hr: null, retPct: 84, progress: 0 }
+};
+
+const $ = id => document.getElementById(id);
+const el = {
+  sidebar: $('sidebar'), sidebarTabs: $('sidebarTabs'), fullTrackLen: $('fullTrackLen'), hrStatusBadge: $('hrStatusBadge'),
+  gpxDropzone: $('gpxDropzone'), gpxFileInput: $('gpxFileInput'), trackList: $('trackList'),
+  btnLoadDefaultGpx: $('btnLoadDefaultGpx'), btnClearCacheGpx: $('btnClearCacheGpx'),
+  cropProfileWrap: $('cropProfileWrap'), cropCanvas: $('cropCanvas'), cropSpanLabel: $('cropSpanLabel'),
+  cropStartMeters: $('cropStartMeters'), cropEndMeters: $('cropEndMeters'),
+  cropStartInput: $('cropStartInput'), cropEndInput: $('cropEndInput'),
+  cropStartSlider: $('cropStartSlider'), cropEndSlider: $('cropEndSlider'),
+  btnStartMinus: $('btnStartMinus'), btnStartPlus: $('btnStartPlus'), btnEndMinus: $('btnEndMinus'), btnEndPlus: $('btnEndPlus'),
+  autoZoomCrop: $('autoZoomCrop'), curveSmoothSlider: $('curveSmoothSlider'), curveSmoothVal: $('curveSmoothVal'),
+  rotSlider: $('rotSlider'), rotInput: $('rotInput'), rotVal: $('rotVal'), rotPresets: $('rotPresets'),
+  trackZoomSlider: $('trackZoomSlider'), trackZoomInput: $('trackZoomInput'), trackZoomVal: $('trackZoomVal'), trackZoomPresets: $('trackZoomPresets'),
+  trackOffsetXSlider: $('trackOffsetXSlider'), trackOffsetXVal: $('trackOffsetXVal'),
+  trackOffsetYSlider: $('trackOffsetYSlider'), trackOffsetYVal: $('trackOffsetYVal'),
+  btnResetTrackTransform: $('btnResetTrackTransform'),
+  layerCountBadge: $('layerCountBadge'), layerList: $('layerList'), addLayerTypeSelect: $('addLayerTypeSelect'),
+  btnAddLayer: $('btnAddLayer'), layerInspector: $('layerInspector'),
+  aspectSelect: $('aspectSelect'), exportPresetSelect: $('exportPresetSelect'), exportInfoText: $('exportInfoText'),
+  btnExportSidebar: $('btnExportSidebar'), showReticle: $('showReticle'),
+  btnSaveJsonSide: $('btnSaveJsonSide'), btnLoadJsonSide: $('btnLoadJsonSide'),
+  btnToggleSidebar: $('btnToggleSidebar'), btnPlayPause: $('btnPlayPause'), btnInstant: $('btnInstant'), btnReset: $('btnReset'),
+  liveSliceLabel: $('liveSliceLabel'), liveSliceToggle: $('liveSliceToggle'),
+  scrubberSlider: $('scrubberSlider'), scrubberPct: $('scrubberPct'),
+  btnSaveJson: $('btnSaveJson'), btnLoadJson: $('btnLoadJson'), jsonFileInput: $('jsonFileInput'), btnExportTop: $('btnExportTop'),
+  canvasStage: $('canvasStage'), posterFrame: $('posterFrame'), displayCanvas: $('displayCanvas'),
+  renderOverlay: $('renderOverlay'), renderStatusText: $('renderStatusText'), renderBarFill: $('renderBarFill'), btnCancelRender: $('btnCancelRender'),
+  btnZoomOut: $('btnZoomOut'), btnZoomReset: $('btnZoomReset'), btnZoomIn: $('btnZoomIn'), btnZoomFit: $('btnZoomFit'),
+  hudDir: $('hudDir'), hudKm: $('hudKm'), hudSpeed: $('hudSpeed'), hudGrade: $('hudGrade'),
+  hudEle: $('hudEle'), hudHr: $('hudHr'), hudRet: $('hudRet'), hudStatus: $('hudStatus'), toast: $('toast')
+};
+
+const displayCtx = el.displayCanvas.getContext('2d', { willReadFrequently: false });
+const cropCtx = el.cropCanvas.getContext('2d');
+const compositor = new Compositor(gpxStore, layerStack);
+
+let toastTimer = null;
+function showToast(msg) {
+  el.toast.textContent = msg;
+  el.toast.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.toast.classList.remove('show'), 3400);
+}
+bus.on(EVENTS.TOAST, showToast);
+
+function escapeHtml(s) {
+  return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+function updatePlayButton() {
+  el.btnPlayPause.textContent = app.isPlaying ? '⏸ Pauza' : (app.isFinished ? '↺ Znova' : '▶ Spustiť');
+}
+
+function updateHud() {
+  el.hudDir.textContent = app.live.dirText;
+  el.hudDir.classList.toggle('rev', app.live.isReversed);
+  el.hudKm.textContent = `${app.live.km.toFixed(2)} / ${app.live.totalKm.toFixed(2)}`;
+  el.hudSpeed.textContent = `${app.live.speed.toFixed(1)} km/h`;
+  el.hudGrade.textContent = `${app.live.grade >= 0 ? '+' : ''}${app.live.grade.toFixed(1)}%`;
+  el.hudEle.textContent = `${Math.round(app.live.ele)} m`;
+  el.hudHr.textContent = app.live.hr !== null ? `${Math.round(app.live.hr)} bpm` : '—';
+  el.hudRet.textContent = `${app.live.retPct}%`;
+  const pct = Math.round(app.live.progress * 100);
+  el.scrubberSlider.value = Math.round(app.live.progress * 1000);
+  el.scrubberPct.textContent = `${pct}%`;
+
+  if (app.isExporting) el.hudStatus.textContent = 'EXPORTUJEM B1 (WORKER)';
+  else if (app.isPlaying) el.hudStatus.textContent = `SKENUJEM (${pct}%)`;
+  else if (app.isFinished) el.hudStatus.textContent = 'DOKONČENÉ (100%)';
+  else el.hudStatus.textContent = pct === 0 ? 'PRIPRAVENÉ' : `PAUZA (${pct}%)`;
+}
+
+function syncLiveFromStep(res, track) {
+  if (!res) return;
+  const b = res.blade;
+  if (b && b.pt && track?.activeCropped) {
+    app.live.dirText = b.dirText || app.live.dirText;
+    app.live.isReversed = !!b.reversed;
+    app.live.km = Math.max(0, (b.pt.distM - track.activeCropped.startM) / 1000);
+    app.live.totalKm = track.activeCropped.lengthM / 1000;
+    app.live.speed = b.pt.speed; app.live.grade = b.pt.grade;
+    app.live.ele = b.pt.eleSmooth; app.live.hr = b.pt.hr;
+  }
+  app.live.retPct = res.retPct ?? app.live.retPct;
+  app.live.progress = res.progress ?? app.live.progress;
+}
+
+function applyCanvasTransform() {
+  el.posterFrame.style.transform = `translate(${app.viewPanX}px, ${app.viewPanY}px) scale(${app.viewZoom})`;
+  el.btnZoomReset.textContent = `${Math.round(app.viewZoom * 100)}%`;
+}
+
+function setViewZoom(nextZoom, anchorX = null, anchorY = null) {
+  const clamped = clamp(nextZoom, 0.3, 6.0);
+  if (anchorX !== null && anchorY !== null) {
+    const rect = el.canvasStage.getBoundingClientRect();
+    const cx = anchorX - (rect.left + rect.width * 0.5), cy = anchorY - (rect.top + rect.height * 0.5);
+    const ratio = clamped / app.viewZoom;
+    app.viewPanX = cx - (cx - app.viewPanX) * ratio;
+    app.viewPanY = cy - (cy - app.viewPanY) * ratio;
+  }
+  app.viewZoom = clamped;
+  if (Math.abs(app.viewZoom - 1.0) < 0.02 && anchorX === null) { app.viewZoom = 1.0; app.viewPanX = 0; app.viewPanY = 0; }
+  applyCanvasTransform();
+}
+
+function resetViewZoom() { app.viewZoom = 1.0; app.viewPanX = 0; app.viewPanY = 0; applyCanvasTransform(); }
+
+let rebuildToken = 0;
+async function rebuildScene({ runSliceIfEnabled = false } = {}) {
+  const token = ++rebuildToken;
+  const asp = ASPECTS[app.aspect] || ASPECTS['b1-portrait'];
+  if (el.displayCanvas.width !== asp.w || el.displayCanvas.height !== asp.h) {
+    el.displayCanvas.width = asp.w; el.displayCanvas.height = asp.h;
+  }
+  app.isFinished = false;
+  await compositor.rebuildPreview(app.aspect, (msg) => { if (msg) el.hudStatus.textContent = msg; });
+  if (token !== rebuildToken) return;
+
+  const primary = layerStack.getPrimarySlitLayer();
+  const track = gpxStore.getById(primary?.params?.trackId);
+  app.live.totalKm = track?.activeCropped ? track.activeCropped.lengthM / 1000 : 0;
+  app.live.km = 0; app.live.progress = 0;
+
+  if (runSliceIfEnabled && app.liveSlice && compositor.primarySim) {
+    runFastLiveSlice(app.liveSliceFrac);
+  } else {
+    compositor.composeToDisplay(displayCtx, true);
+    updateHud();
+  }
+}
+
+const debouncedRebuildSlice = debounce(() => {
+  if (!app.isPlaying && !app.isExporting) rebuildScene({ runSliceIfEnabled: true });
+}, 90);
+
+function runFastLiveSlice(frac = 0.24) {
+  const sim = compositor.primarySim;
+  if (!sim) { compositor.composeToDisplay(displayCtx, true); return; }
+  const primary = layerStack.getPrimarySlitLayer();
+  const track = gpxStore.getById(primary?.params?.trackId);
+  const targetC = clamp(frac, 0.04, 1.0) * getScannerMaxCursor(sim, sim.scanner);
+  const isUnidir = sim.cfg.scannerId === 'angled-linear' && sim.cfg.scannerParams?.directionMode === 'unidirectional';
+  const stepSize = isUnidir ? 5 : 3.2;
+
+  const t0 = performance.now();
+  let lastRes = null;
+  while (sim.cursor < targetC - 0.01 && !sim.isFinished && performance.now() - t0 < 130) {
+    lastRes = stepSlitSimulation(sim, Math.min(stepSize, targetC - sim.cursor));
+  }
+  if (lastRes) syncLiveFromStep(lastRes, track);
+  compositor.composeToDisplay(displayCtx, true);
+  updateHud();
+}
+
+async function runInstantRender(targetFrac = 1.0) {
+  if (app.isExporting) return;
+  app.isPlaying = false; updatePlayButton();
+  await rebuildScene({ runSliceIfEnabled: false });
+
+  const sim = compositor.primarySim;
+  if (!sim) { compositor.composeToDisplay(displayCtx, true); return; }
+
+  const primary = layerStack.getPrimarySlitLayer();
+  const track = gpxStore.getById(primary?.params?.trackId);
+  const targetCursor = clamp(targetFrac, 0, 1) * getScannerMaxCursor(sim, sim.scanner);
+  if (targetCursor <= 0.01) { compositor.composeToDisplay(displayCtx, true); updateHud(); return; }
+
+  app.isInstantRendering = true;
+  el.renderOverlay.classList.remove('hidden'); el.btnCancelRender.classList.add('hidden');
+  el.renderStatusText.textContent = 'Renderujem náhľad 0%...'; el.renderBarFill.style.width = '0%';
+  const isUnidir = sim.cfg.scannerId === 'angled-linear' && sim.cfg.scannerParams?.directionMode === 'unidirectional';
+  const stepSize = isUnidir ? 4 : 2.5;
+
+  function chunk() {
+    if (!app.isInstantRendering) return;
+    const t0 = performance.now(); let lastRes = null;
+    while (sim.cursor < targetCursor - 0.01 && !sim.isFinished && performance.now() - t0 < 24) {
+      lastRes = stepSlitSimulation(sim, Math.min(stepSize, targetCursor - sim.cursor));
+    }
+    if (lastRes) syncLiveFromStep(lastRes, track);
+    const pct = Math.round((sim.cursor / Math.max(1, targetCursor)) * 100);
+    el.renderStatusText.textContent = `Renderujem náhľad ${pct}%...`;
+    el.renderBarFill.style.width = `${pct}%`;
+
+    if (sim.cursor < targetCursor - 0.01 && !sim.isFinished) requestAnimationFrame(chunk);
+    else {
+      app.isInstantRendering = false; app.isFinished = sim.isFinished;
+      el.renderOverlay.classList.add('hidden'); updatePlayButton();
+      compositor.composeToDisplay(displayCtx, true); updateHud();
+    }
+  }
+  requestAnimationFrame(chunk);
+}
+
+function renderTrackListUI() {
+  const tracks = gpxStore.tracks, active = gpxStore.getActive();
+  el.trackList.innerHTML = '';
+  for (const t of tracks) {
+    const item = document.createElement('div');
+    item.className = `track-item ${t.id === active?.id ? 'active' : ''}`;
+    item.innerHTML = `<div class="track-item-info"><div class="track-item-name">${escapeHtml(t.name)}</div><div class="track-item-meta">${(t.totalRoundedM / 1000).toFixed(2)} km · ${t.points.length} bodov ${t.hasHr ? '· HR' : ''}</div></div>`;
+    item.addEventListener('click', () => { gpxStore.setActive(t.id); syncTrackUi(); });
+    if (tracks.length > 1) {
+      const del = document.createElement('button');
+      del.className = 'icon-btn danger'; del.textContent = '✕';
+      del.addEventListener('click', (e) => {
+        e.stopPropagation(); gpxStore.removeTrack(t.id); persistTracksToIndexedDb();
+        syncTrackUi(); renderLayerInspector(); rebuildScene({ runSliceIfEnabled: true });
+      });
+      item.appendChild(del);
+    }
+    el.trackList.appendChild(item);
+  }
+}
+
+function drawCropProfile() {
+  const trk = gpxStore.getActive();
+  if (!trk) return;
+  const rect = el.cropProfileWrap.getBoundingClientRect();
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const W = Math.max(200, Math.round(rect.width)), H = Math.max(54, Math.round(rect.height));
+  el.cropCanvas.width = W * dpr; el.cropCanvas.height = H * dpr;
+  cropCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  cropCtx.fillStyle = '#0e1014'; cropCtx.fillRect(0, 0, W, H);
+
+  const pts = trk.points, total = Math.max(10, trk.totalDistM);
+  let minE = Infinity, maxE = -Infinity;
+  for (const p of pts) { if (p.eleSmooth < minE) minE = p.eleSmooth; if (p.eleSmooth > maxE) maxE = p.eleSmooth; }
+  const eSpan = Math.max(10, maxE - minE);
+  const xOf = d => (d / total) * W, yOf = e => H - 8 - ((e - minE) / eSpan) * (H - 18);
+
+  cropCtx.beginPath(); cropCtx.moveTo(0, H);
+  for (const p of pts) cropCtx.lineTo(xOf(p.distM), yOf(p.eleSmooth));
+  cropCtx.lineTo(W, H); cropCtx.closePath();
+  cropCtx.fillStyle = 'rgba(148,163,184,0.14)'; cropCtx.fill();
+
+  const sx = xOf(trk.cropStartM), ex = xOf(trk.cropEndM);
+  cropCtx.save(); cropCtx.beginPath(); cropCtx.rect(sx, 0, Math.max(2, ex - sx), H); cropCtx.clip();
+  cropCtx.beginPath(); cropCtx.moveTo(0, H);
+  for (const p of pts) cropCtx.lineTo(xOf(p.distM), yOf(p.eleSmooth));
+  cropCtx.lineTo(W, H); cropCtx.closePath();
+  cropCtx.fillStyle = 'rgba(249,115,22,0.28)'; cropCtx.fill();
+  cropCtx.beginPath();
+  pts.forEach((p, i) => { if (i === 0) cropCtx.moveTo(xOf(p.distM), yOf(p.eleSmooth)); else cropCtx.lineTo(xOf(p.distM), yOf(p.eleSmooth)); });
+  cropCtx.strokeStyle = '#f97316'; cropCtx.lineWidth = 1.6; cropCtx.stroke();
+  cropCtx.restore();
+  cropCtx.fillStyle = '#f97316';
+  cropCtx.fillRect(Math.max(0, sx - 1), 0, 2, H); cropCtx.fillRect(Math.min(W - 2, ex - 1), 0, 2, H);
+}
+
+function syncTrackUi() {
+  const trk = gpxStore.getActive();
+  renderTrackListUI();
+  if (!trk) return;
+  el.fullTrackLen.textContent = `${(trk.totalRoundedM / 1000).toFixed(2)} km`;
+  el.hrStatusBadge.textContent = trk.hasHr ? 'HR: AKTÍVNY' : 'HR: CHÝBA';
+  el.hrStatusBadge.className = `badge ${trk.hasHr ? 'ok' : 'warn'}`;
+  const maxM = trk.totalRoundedM;
+  el.cropStartSlider.max = maxM; el.cropEndSlider.max = maxM;
+  el.cropStartSlider.value = trk.cropStartM; el.cropEndSlider.value = trk.cropEndM;
+  el.cropStartInput.max = (maxM / 1000).toFixed(2); el.cropEndInput.max = (maxM / 1000).toFixed(2);
+  el.cropStartInput.value = (trk.cropStartM / 1000).toFixed(2); el.cropEndInput.value = (trk.cropEndM / 1000).toFixed(2);
+  el.cropStartMeters.textContent = `${trk.cropStartM} m`; el.cropEndMeters.textContent = `${trk.cropEndM} m`;
+  el.cropSpanLabel.textContent = `${(trk.cropStartM / 1000).toFixed(2)} – ${(trk.cropEndM / 1000).toFixed(2)} km`;
+  el.curveSmoothSlider.value = trk.curveSmooth; el.curveSmoothVal.textContent = `${trk.curveSmooth}%`;
+  drawCropProfile();
+}
+
+function syncTransformUi() {
+  const tf = gpxStore.transform;
+  el.autoZoomCrop.checked = tf.autoZoomCrop;
+  el.rotSlider.value = tf.rotationDeg; el.rotInput.value = tf.rotationDeg; el.rotVal.textContent = `${tf.rotationDeg}°`;
+  el.rotPresets.querySelectorAll('.rot-preset').forEach(b => b.classList.toggle('active', Number(b.dataset.deg) === tf.rotationDeg));
+  el.trackZoomSlider.value = tf.trackZoom; el.trackZoomInput.value = tf.trackZoom; el.trackZoomVal.textContent = `${tf.trackZoom}%`;
+  el.trackZoomPresets.querySelectorAll('.tz-preset').forEach(b => b.classList.toggle('active', Number(b.dataset.zoom) === tf.trackZoom));
+  el.trackOffsetXSlider.value = tf.trackOffsetX; el.trackOffsetXVal.textContent = `${tf.trackOffsetX > 0 ? '+' : ''}${tf.trackOffsetX}%`;
+  el.trackOffsetYSlider.value = tf.trackOffsetY; el.trackOffsetYVal.textContent = `${tf.trackOffsetY > 0 ? '+' : ''}${tf.trackOffsetY}%`;
+}
+
+async function persistTracksToIndexedDb() {
+  await saveStoredTracks(gpxStore.tracks.map(t => ({
+    id: t.id, name: t.name, rawPts: t.rawPts, cropStartM: t.cropStartM, cropEndM: t.cropEndM, curveSmooth: t.curveSmooth
+  })));
+}
+
+function renderLayerListUI() {
+  const layers = layerStack.getAll(), sel = layerStack.getSelected();
+  el.layerCountBadge.textContent = String(layers.length);
+  el.layerList.innerHTML = '';
+
+  for (let i = layers.length - 1; i >= 0; i--) {
+    const lyr = layers[i], meta = LAYER_TYPE_META[lyr.type] || { tag: 'LYR' };
+    const row = document.createElement('div');
+    row.className = `layer-row ${lyr.id === sel?.id ? 'selected' : ''} ${lyr.visible ? '' : 'muted'}`;
+
+    const mkBtn = (txt, title, cls, disabled, fn) => {
+      const b = document.createElement('button');
+      b.className = cls; b.textContent = txt; b.title = title; b.disabled = disabled;
+      b.addEventListener('click', (e) => { e.stopPropagation(); fn(); });
+      return b;
+    };
+
+    const visBtn = mkBtn(lyr.visible ? '◉' : '○', 'Viditeľnosť', 'icon-btn', false, () => {
+      layerStack.update(lyr.id, { visible: !lyr.visible }, true); rebuildScene({ runSliceIfEnabled: true });
+    });
+    const tag = document.createElement('span'); tag.className = 'layer-type-tag'; tag.textContent = meta.tag;
+    const name = document.createElement('span'); name.className = 'layer-name'; name.textContent = lyr.name;
+    const actions = document.createElement('div'); actions.className = 'layer-actions';
+    actions.append(
+      mkBtn('↑', 'Vyššie', 'icon-btn', i === layers.length - 1, () => { layerStack.move(lyr.id, +1); rebuildScene({ runSliceIfEnabled: true }); }),
+      mkBtn('↓', 'Nižšie', 'icon-btn', i === 0, () => { layerStack.move(lyr.id, -1); rebuildScene({ runSliceIfEnabled: true }); }),
+      mkBtn('⧉', 'Duplikovať', 'icon-btn', false, () => { layerStack.duplicate(lyr.id); rebuildScene({ runSliceIfEnabled: true }); }),
+      mkBtn('✕', 'Zmazať', 'icon-btn danger', layers.length <= 1, () => { layerStack.remove(lyr.id); rebuildScene({ runSliceIfEnabled: true }); })
+    );
+    row.append(visBtn, tag, name, actions);
+    row.addEventListener('click', () => layerStack.select(lyr.id));
+    el.layerList.appendChild(row);
+  }
+}
+
+function buildTrackSelectorHtml(selectedTrackId) {
+  return [`<option value="">Aktívna GPX trasa</option>`]
+    .concat(gpxStore.tracks.map(t => `<option value="${t.id}" ${t.id === selectedTrackId ? 'selected' : ''}>${escapeHtml(t.name)}</option>`))
+    .join('');
+}
+
+function renderLayerInspector() {
+  const layer = layerStack.getSelected();
+  el.layerInspector.innerHTML = '';
+  if (!layer) return;
+  const meta = LAYER_TYPE_META[layer.type] || { label: layer.type, defaultName: 'Vrstva' };
+
+  const commonSec = document.createElement('div');
+  commonSec.className = 'section';
+  commonSec.innerHTML = `
+    <div class="section-head"><span class="section-title"><span class="section-num">★</span>${escapeHtml(meta.label)}</span><span class="mono-small">${layer.id.slice(0, 10)}</span></div>
+    <div class="control-group"><label class="control-label" style="display:block; margin-bottom:4px;">Názov vrstvy</label><input type="text" id="inspLayerName" value="${escapeHtml(layer.name)}" /></div>
+    <div class="grid-2" style="margin-top: 8px;">
+      <div class="control-group">
+        <div class="control-row"><label class="control-label">Krytie</label><span class="control-val" id="inspOpacityVal">${layer.opacity}%</span></div>
+        <input type="range" id="inspOpacity" min="0" max="100" step="1" value="${layer.opacity}" />
+      </div>
+      <div class="control-group">
+        <label class="control-label" style="display:block; margin-bottom:5px;">Prelínanie</label>
+        <select id="inspBlend">${BLEND_MODES.map(m => `<option value="${m.value}" ${m.value === layer.blendMode ? 'selected' : ''}>${m.label}</option>`).join('')}</select>
+      </div>
+    </div>
+  `;
+  el.layerInspector.appendChild(commonSec);
+
+  commonSec.querySelector('#inspLayerName').addEventListener('change', (e) => {
+    layerStack.update(layer.id, { name: e.target.value.trim() || meta.defaultName }, true);
+  });
+  commonSec.querySelector('#inspOpacity').addEventListener('input', (e) => {
+    const v = Number(e.target.value);
+    commonSec.querySelector('#inspOpacityVal').textContent = `${v}%`;
+    layerStack.update(layer.id, { opacity: v });
+    if (layer.type === 'vector' || layer.type === 'footer' || layer.id === compositor.primarySlitLayerId) compositor.composeToDisplay(displayCtx, true);
+    else debouncedRebuildSlice();
+  });
+  commonSec.querySelector('#inspBlend').addEventListener('change', (e) => {
+    layerStack.update(layer.id, { blendMode: e.target.value }); debouncedRebuildSlice();
+  });
+
+  if (layer.type === 'slit') renderSlitInspector(layer);
+  else if (layer.type === 'terrain') renderTerrainInspector(layer);
+  else if (layer.type === 'image') renderImageInspector(layer);
+  else if (layer.type === 'paper') renderPaperInspector(layer);
+  else if (layer.type === 'vector') renderVectorInspector(layer);
+  else if (layer.type === 'footer') renderFooterInspector(layer);
+}
+
+function renderSlitInspector(layer) {
+  const p = layer.params;
+  if (!p.scannerParams) p.scannerParams = {};
+  if (!p.brushParams) p.brushParams = {};
+
+  const sec1 = document.createElement('div');
+  sec1.className = 'section';
+  const brushes = registry.listBrushes();
+  sec1.innerHTML = `
+    <div class="section-head"><span class="section-title">Štetec &amp; Kanály štrbiny</span></div>
+    <div class="control-group"><label class="control-label" style="display:block; margin-bottom:4px;">GPX trasa</label><select id="slitTrackSel">${buildTrackSelectorHtml(p.trackId)}</select></div>
+    <label class="check-row"><input type="checkbox" id="slitDrawRoute" ${p.drawRoute !== false ? 'checked' : ''} />Kresliť pigment GPX trasy (drawRoute)</label>
+    <label class="check-row"><input type="checkbox" id="slitAffectUnderlay" ${p.affectUnderlay !== false ? 'checked' : ''} />Rozmazávať vrstvy pod sebou (affectUnderlay)</label>
+    <div class="control-divider">
+      <div class="control-row"><span class="control-label">Fyzika štetca (Pluginy)</span></div>
+      <div class="brush-grid" id="slitBrushGrid">
+        ${brushes.map(b => `<button class="media-card ${b.id === p.brushId ? 'active' : ''}" data-brush="${b.id}"><span class="media-card-title">${escapeHtml(b.name)}</span><span class="media-card-desc">${escapeHtml(b.description || '')}</span></button>`).join('')}
+      </div>
+      <div id="slitBrushExtraParams"></div>
+    </div>
+    <div class="control-divider">
+      <div class="control-group"><div class="control-row"><label class="control-label">Dĺžka ťahu / sila rozmazania</label><span class="control-val" id="slitRetVal">${p.retention}%</span></div><input type="range" id="slitRet" min="15" max="99" value="${p.retention}" /></div>
+      <div class="control-group"><div class="control-row"><label class="control-label">Naberanie pigmentu čepeľou</label><span class="control-val" id="slitPickVal">${p.pickup}%</span></div><input type="range" id="slitPick" min="10" max="100" value="${p.pickup}" /></div>
+      <div class="control-group"><div class="control-row"><label class="control-label">Drsnosť čepele / difúzia</label><span class="control-val" id="slitTexVal">${p.texture}%</span></div><input type="range" id="slitTex" min="0" max="100" value="${p.texture}" /></div>
+      <label class="check-row"><input type="checkbox" id="slitWetOnWet" ${p.wetOnWet !== false ? 'checked' : ''} />Mokrý povrch (Wet-on-Wet)</label>
+    </div>
+  `;
+  el.layerInspector.appendChild(sec1);
+
+  const renderBrushExtra = () => {
+    const brush = registry.getBrush(p.brushId);
+    buildSchemaControls(sec1.querySelector('#slitBrushExtraParams'), brush?.params || [], p.brushParams, {
+      onInput: () => debouncedRebuildSlice(), onChange: () => rebuildScene({ runSliceIfEnabled: true })
+    });
+  };
+  renderBrushExtra();
+
+  sec1.querySelector('#slitTrackSel').addEventListener('change', (e) => { p.trackId = e.target.value || null; rebuildScene({ runSliceIfEnabled: true }); });
+  sec1.querySelector('#slitDrawRoute').addEventListener('change', (e) => { p.drawRoute = e.target.checked; rebuildScene({ runSliceIfEnabled: true }); });
+  sec1.querySelector('#slitAffectUnderlay').addEventListener('change', (e) => { p.affectUnderlay = e.target.checked; rebuildScene({ runSliceIfEnabled: true }); });
+  sec1.querySelector('#slitBrushGrid').addEventListener('click', (e) => {
+    const btn = e.target.closest('.media-card');
+    if (!btn) return;
+    p.brushId = btn.dataset.brush;
+    sec1.querySelectorAll('.media-card').forEach(b => b.classList.toggle('active', b === btn));
+    p.brushParams = { ...registry.getDefaults('brushes', p.brushId), ...p.brushParams };
+    renderBrushExtra(); rebuildScene({ runSliceIfEnabled: true });
+  });
+  sec1.querySelector('#slitRet').addEventListener('input', (e) => { p.retention = +e.target.value; sec1.querySelector('#slitRetVal').textContent = `${p.retention}%`; debouncedRebuildSlice(); });
+  sec1.querySelector('#slitPick').addEventListener('input', (e) => { p.pickup = +e.target.value; sec1.querySelector('#slitPickVal').textContent = `${p.pickup}%`; debouncedRebuildSlice(); });
+  sec1.querySelector('#slitTex').addEventListener('input', (e) => { p.texture = +e.target.value; sec1.querySelector('#slitTexVal').textContent = `${p.texture}%`; debouncedRebuildSlice(); });
+  sec1.querySelector('#slitWetOnWet').addEventListener('change', (e) => { p.wetOnWet = e.target.checked; debouncedRebuildSlice(); });
+
+  const sec2 = document.createElement('div');
+  sec2.className = 'section';
+  const scanners = registry.listScanners();
+  const mOpts = (cur) => [
+    ['speed', 'Rýchlosť (GPX km/h)'], ['grade', 'Sklon terénu (%)'], ['hr', 'Srdcový tep (HR bpm)'],
+    ['ele', 'Nadmorská výška (m)'], ['curvature', 'Krivosť zákrut'], ['manual', 'Manuálne (bez modulácie)']
+  ].map(([v, l]) => `<option value="${v}" ${v === cur ? 'selected' : ''}>${l}</option>`).join('');
+
+  sec2.innerHTML = `
+    <div class="section-head"><span class="section-title">Univerzálna štrbina &amp; Modulácia</span></div>
+    <div class="control-group"><label class="control-label" style="display:block; margin-bottom:4px;">Geometria skenera</label><select id="slitScannerSel">${scanners.map(sc => `<option value="${sc.id}" ${sc.id === p.scannerId ? 'selected' : ''}>${escapeHtml(sc.name)}</option>`).join('')}</select></div>
+    <div id="slitAngleQuickWrap" class="grid-4" style="margin-bottom: 8px;">
+      <button class="sm ang-q" data-ang="90">90° ↓</button><button class="sm ang-q" data-ang="0">0° →</button>
+      <button class="sm ang-q" data-ang="45">45° ↘</button><button class="sm ang-q" data-ang="135">135° ↙</button>
+    </div>
+    <div id="slitScannerParams"></div>
+    <div class="control-divider">
+      <div class="control-group"><label class="control-label" style="display:block; margin-bottom:4px;">Riadenie rýchlosti animácie</label>
+        <select id="slitSpeedDriver">
+          <option value="geometry" ${p.speedDriver === 'geometry' ? 'selected' : ''}>Geometria trasy</option>
+          <option value="gpx-speed" ${p.speedDriver === 'gpx-speed' ? 'selected' : ''}>Rýchlosť z GPX</option>
+          <option value="constant" ${p.speedDriver === 'constant' ? 'selected' : ''}>Konštantná</option>
+        </select>
+      </div>
+      <div class="control-group"><div class="control-row"><label class="control-label">Základná rýchlosť</label><span class="control-val" id="slitSpeedVal">${p.scanSpeed}%</span></div><input type="range" id="slitSpeed" min="5" max="100" value="${p.scanSpeed}" /></div>
+    </div>
+    <div class="control-divider">
+      <div class="control-group"><label class="control-label" style="display:block; margin-bottom:4px;">Dĺžku rozmazania riadi</label><select id="slitModMetric">${mOpts(p.modMetric)}</select></div>
+      <div class="control-group"><div class="control-row"><label class="control-label">Sila vplyvu</label><span class="control-val" id="slitModDepthVal">${p.modDepth}%</span></div><input type="range" id="slitModDepth" min="0" max="100" value="${p.modDepth}" /></div>
+    </div>
+    <div class="control-divider">
+      <div class="control-group"><label class="control-label" style="display:block; margin-bottom:4px;">Dynamickú šírku štrbiny riadi</label><select id="slitWidthMetric">${mOpts(p.widthMetric || 'manual')}</select></div>
+      <div class="control-group"><div class="control-row"><label class="control-label">Hĺbka dynamickej šírky</label><span class="control-val" id="slitWidthDepthVal">${p.widthDepth || 0}%</span></div><input type="range" id="slitWidthDepth" min="0" max="100" value="${p.widthDepth || 0}" /></div>
+    </div>
+  `;
+  el.layerInspector.appendChild(sec2);
+
+  const renderScannerExtra = () => {
+    const sc = registry.getScanner(p.scannerId);
+    sec2.querySelector('#slitAngleQuickWrap').classList.toggle('hidden', p.scannerId !== 'angled-linear');
+    buildSchemaControls(sec2.querySelector('#slitScannerParams'), sc?.params || [], p.scannerParams, {
+      onInput: (key) => { if (key === 'edgeSoftness' && compositor.primarySim) updateBladeEdgeMask(compositor.primarySim); debouncedRebuildSlice(); },
+      onChange: () => rebuildScene({ runSliceIfEnabled: true })
+    });
+  };
+  renderScannerExtra();
+
+  sec2.querySelector('#slitScannerSel').addEventListener('change', (e) => {
+    p.scannerId = e.target.value;
+    p.scannerParams = { ...registry.getDefaults('scanners', p.scannerId), ...p.scannerParams };
+    renderScannerExtra(); rebuildScene({ runSliceIfEnabled: true });
+  });
+  sec2.querySelector('#slitAngleQuickWrap').addEventListener('click', (e) => {
+    const btn = e.target.closest('.ang-q'); if (!btn) return;
+    p.scannerParams.angleDeg = Number(btn.dataset.ang); renderScannerExtra(); rebuildScene({ runSliceIfEnabled: true });
+  });
+  sec2.querySelector('#slitSpeedDriver').addEventListener('change', (e) => { p.speedDriver = e.target.value; });
+  sec2.querySelector('#slitSpeed').addEventListener('input', (e) => { p.scanSpeed = +e.target.value; sec2.querySelector('#slitSpeedVal').textContent = `${p.scanSpeed}%`; });
+  sec2.querySelector('#slitModMetric').addEventListener('change', (e) => { p.modMetric = e.target.value; debouncedRebuildSlice(); });
+  sec2.querySelector('#slitModDepth').addEventListener('input', (e) => { p.modDepth = +e.target.value; sec2.querySelector('#slitModDepthVal').textContent = `${p.modDepth}%`; debouncedRebuildSlice(); });
+  sec2.querySelector('#slitWidthMetric').addEventListener('change', (e) => { p.widthMetric = e.target.value; debouncedRebuildSlice(); });
+  sec2.querySelector('#slitWidthDepth').addEventListener('input', (e) => { p.widthDepth = +e.target.value; sec2.querySelector('#slitWidthDepthVal').textContent = `${p.widthDepth}%`; debouncedRebuildSlice(); });
+
+  const sec3 = document.createElement('div');
+  sec3.className = 'section';
+  const cc = p.customColors || { bg: '#f3efe6', c0: '#18181b', c1: '#be123c', c2: '#f97316', c3: '#facc15' };
+  const en = p.enabledStops || [true, true, true, true];
+  sec3.innerHTML = `
+    <div class="section-head"><span class="section-title">Paleta GPX pigmentu &amp; Stopa</span></div>
+    <div class="palette-grid" id="slitPaletteGrid">
+      ${Object.keys(DEFAULT_PALETTES).map(k => {
+        const pal = DEFAULT_PALETTES[k];
+        return `<button class="palette-btn ${p.palette === k ? 'active' : ''}" data-pal="${k}"><div class="palette-swatches"><span style="background:${rgbToHex(pal.bg)}"></span><span style="background:${rgbToHex(pal.stops[0])}"></span><span style="background:${rgbToHex(pal.stops[1])}"></span><span style="background:${rgbToHex(pal.stops[2])}"></span></div><span class="palette-name">${pal.name}</span></button>`;
+      }).join('')}
+      <button class="palette-btn ${p.palette === 'custom' ? 'active' : ''}" data-pal="custom"><div class="palette-swatches" id="slitCustomSwatch"><span style="background:${cc.bg}"></span><span style="background:${cc.c0}"></span><span style="background:${cc.c1}"></span><span style="background:${cc.c2}"></span></div><span class="palette-name">Vlastná</span></button>
+    </div>
+    <div class="control-row" style="margin-top:6px; margin-bottom:2px;"><span class="control-label">Uzly palety</span><span class="mono-small">klik na názov = zap/vyp</span></div>
+    <div class="custom-colors-grid" id="slitColorsGrid">
+      <div class="color-slot"><input type="color" id="scBg" value="${cc.bg}" /><span>Papier</span></div>
+      ${['Min', 'Str 1', 'Str 2', 'Max'].map((lbl, idx) => `<div class="color-slot ${en[idx] ? '' : 'off'}" data-stop-slot="${idx}"><input type="color" id="scC${idx}" value="${cc['c' + idx]}" /><button type="button" class="color-toggle ${en[idx] ? 'active' : ''}" data-stop="${idx}"><span class="stop-dot"></span>${lbl}</button></div>`).join('')}
+    </div>
+    <div class="control-group" style="margin-top:10px;"><label class="control-label" style="display:block; margin-bottom:4px;">Farebné kódovanie GPX</label>
+      <select id="slitColorMetric">
+        <option value="grade" ${p.colorMetric === 'grade' ? 'selected' : ''}>Sklon terénu (%)</option>
+        <option value="speed" ${p.colorMetric === 'speed' ? 'selected' : ''}>Rýchlosť (km/h)</option>
+        <option value="ele" ${p.colorMetric === 'ele' ? 'selected' : ''}>Nadmorská výška (m)</option>
+        <option value="hr" ${p.colorMetric === 'hr' ? 'selected' : ''}>Srdcový tep (bpm)</option>
+        <option value="curvature" ${p.colorMetric === 'curvature' ? 'selected' : ''}>Krivosť zákrut</option>
+        <option value="mono" ${p.colorMetric === 'mono' ? 'selected' : ''}>Monochromatická</option>
+      </select>
+    </div>
+    <div class="control-group"><div class="control-row"><label class="control-label">Hrúbka zdrojovej GPX stopy</label><span class="control-val" id="slitStrokeVal">${p.strokeWidth} px</span></div><input type="range" id="slitStroke" min="2" max="36" value="${p.strokeWidth}" /></div>
+  `;
+  el.layerInspector.appendChild(sec3);
+
+  sec3.querySelector('#slitPaletteGrid').addEventListener('click', (e) => {
+    const btn = e.target.closest('.palette-btn'); if (!btn) return;
+    p.palette = btn.dataset.pal;
+    if (p.palette !== 'custom') {
+      const pal = DEFAULT_PALETTES[p.palette];
+      p.customColors = { bg: rgbToHex(pal.bg), c0: rgbToHex(pal.stops[0]), c1: rgbToHex(pal.stops[1]), c2: rgbToHex(pal.stops[2]), c3: rgbToHex(pal.stops[3]) };
+      const paper = layerStack.getPaperLayer(); if (paper) paper.params.color = p.customColors.bg;
+    }
+    renderLayerInspector(); rebuildScene({ runSliceIfEnabled: true });
+  });
+  ['scBg', 'scC0', 'scC1', 'scC2', 'scC3'].forEach(cid => {
+    sec3.querySelector(`#${cid}`).addEventListener('input', () => {
+      p.customColors = { bg: sec3.querySelector('#scBg').value, c0: sec3.querySelector('#scC0').value, c1: sec3.querySelector('#scC1').value, c2: sec3.querySelector('#scC2').value, c3: sec3.querySelector('#scC3').value };
+      p.palette = 'custom';
+      const paper = layerStack.getPaperLayer(); if (paper && cid === 'scBg') paper.params.color = p.customColors.bg;
+      sec3.querySelectorAll('.palette-btn').forEach(b => b.classList.toggle('active', b.dataset.pal === 'custom'));
+      const spans = sec3.querySelectorAll('#slitCustomSwatch span');
+      [p.customColors.bg, p.customColors.c0, p.customColors.c1, p.customColors.c2].forEach((col, i) => { if (spans[i]) spans[i].style.background = col; });
+      debouncedRebuildSlice();
+    });
+  });
+  sec3.querySelector('#slitColorsGrid').addEventListener('click', (e) => {
+    const btn = e.target.closest('.color-toggle'); if (!btn) return;
+    const idx = Number(btn.dataset.stop);
+    if (p.enabledStops[idx] && p.enabledStops.filter(Boolean).length <= 1) { showToast('Aspoň jedna farba musí zostať zapnutá.'); return; }
+    p.enabledStops[idx] = !p.enabledStops[idx]; renderLayerInspector(); rebuildScene({ runSliceIfEnabled: true });
+  });
+  sec3.querySelector('#slitColorMetric').addEventListener('change', (e) => { p.colorMetric = e.target.value; rebuildScene({ runSliceIfEnabled: true }); });
+  sec3.querySelector('#slitStroke').addEventListener('input', (e) => { p.strokeWidth = +e.target.value; sec3.querySelector('#slitStrokeVal').textContent = `${p.strokeWidth} px`; debouncedRebuildSlice(); });
+}
+
+function renderTerrainInspector(layer) {
+  const sec = document.createElement('div'); sec.className = 'section';
+  const solarTxt = compositor.lastTerrainSolar
+    ? `Slnko: ${compositor.lastTerrainSolar.azimuthDeg}° / ${compositor.lastTerrainSolar.elevationDeg}° (${compositor.lastTerrainSolar.source})`
+    : 'AWS Mapzen Terrarium DEM (1:1 s GPX)';
+  sec.innerHTML = `
+    <div class="section-head"><span class="section-title">GPS Reliéf (Terrarium DEM)</span><button id="btnRefreshDem" class="sm">↺ Načítať</button></div>
+    <div class="mono-small" style="margin-bottom:8px;">${escapeHtml(solarTxt)}</div>
+    <div class="control-group"><label class="control-label" style="display:block; margin-bottom:4px;">Referenčná GPX trasa</label><select id="demTrackSel">${buildTrackSelectorHtml(layer.params.trackId)}</select></div>
+    <div id="demSchemaWrap" class="control-divider"></div>
+  `;
+  el.layerInspector.appendChild(sec);
+  sec.querySelector('#demTrackSel').addEventListener('change', (e) => { layer.params.trackId = e.target.value || null; rebuildScene({ runSliceIfEnabled: true }); });
+  sec.querySelector('#btnRefreshDem').addEventListener('click', () => rebuildScene({ runSliceIfEnabled: true }).then(renderLayerInspector));
+  buildSchemaControls(sec.querySelector('#demSchemaWrap'), terrainLayerPlugin.params, layer.params, {
+    onInput: () => debouncedRebuildSlice(), onChange: () => rebuildScene({ runSliceIfEnabled: true })
+  });
+}
+
+function renderImageInspector(layer) {
+  const sec = document.createElement('div'); sec.className = 'section'; const p = layer.params;
+  sec.innerHTML = `
+    <div class="section-head"><span class="section-title">Podkladové PNG / JPG</span></div>
+    <div class="dropzone" id="imgDropzone"><div class="dropzone-title">Nahrať podkladové PNG / JPG / WebP</div><div class="dropzone-sub">Štrbina nad touto vrstvou vie fyzikálne naberať pixely</div><input type="file" id="imgFileInput" accept="image/png,image/jpeg,image/webp" class="hidden" /></div>
+    <div class="bg-thumb-row ${p.dataUrl ? '' : 'hidden'}"><img class="bg-thumb" src="${p.dataUrl || ''}" alt="Podklad" /><div class="bg-meta"><div class="bg-meta-name">${escapeHtml(p.name || 'podklad.png')}</div><div class="mono-small">Aktívny podklad</div></div><button id="btnClearImg" class="danger sm">✕</button></div>
+    <div class="control-group"><label class="control-label" style="display:block; margin-bottom:4px;">Prispôsobenie formátu</label>
+      <select id="imgFitSel"><option value="cover" ${p.fit === 'cover' ? 'selected' : ''}>Cover</option><option value="contain" ${p.fit === 'contain' ? 'selected' : ''}>Contain</option><option value="stretch" ${p.fit === 'stretch' ? 'selected' : ''}>Stretch</option></select>
+    </div>
+  `;
+  el.layerInspector.appendChild(sec);
+  const fileInput = sec.querySelector('#imgFileInput'), drop = sec.querySelector('#imgDropzone');
+  const handleFile = (file) => {
+    if (!file || !file.type.startsWith('image/')) return;
+    const reader = new FileReader();
+    reader.onload = () => { p.dataUrl = reader.result; p.name = file.name; layerStack.update(layer.id, { name: file.name }, true); renderLayerInspector(); rebuildScene({ runSliceIfEnabled: true }); showToast(`Nahraný podklad: ${file.name}`); };
+    reader.readAsDataURL(file);
+  };
+  drop.addEventListener('click', () => { fileInput.value = ''; fileInput.click(); });
+  fileInput.addEventListener('change', (e) => handleFile(e.target.files[0]));
+  drop.addEventListener('dragover', (e) => { e.preventDefault(); drop.classList.add('dragover'); });
+  drop.addEventListener('dragleave', () => drop.classList.remove('dragover'));
+  drop.addEventListener('drop', (e) => { e.preventDefault(); drop.classList.remove('dragover'); handleFile(e.dataTransfer.files[0]); });
+  sec.querySelector('#btnClearImg').addEventListener('click', () => { p.dataUrl = null; p.name = ''; renderLayerInspector(); rebuildScene({ runSliceIfEnabled: true }); });
+  sec.querySelector('#imgFitSel').addEventListener('change', (e) => { p.fit = e.target.value; rebuildScene({ runSliceIfEnabled: true }); });
+}
+
+function renderPaperInspector(layer) {
+  const sec = document.createElement('div'); sec.className = 'section'; const p = layer.params;
+  sec.innerHTML = `
+    <div class="section-head"><span class="section-title">Papier &amp; Textúra</span></div>
+    <div class="control-group"><div class="control-row"><label class="control-label">Farba papiera</label><input type="color" id="paperColorInp" value="${p.color || '#f3efe6'}" style="width:48px;height:24px;border:1px solid var(--border-strong);border-radius:4px;background:transparent;" /></div></div>
+    <div class="control-group"><div class="control-row"><label class="control-label">Zrno papiera (1:1 v B1)</label><span class="control-val" id="paperGrainVal">${p.paperGrain ?? 55}%</span></div><input type="range" id="paperGrainInp" min="0" max="100" value="${p.paperGrain ?? 55}" /></div>
+  `;
+  el.layerInspector.appendChild(sec);
+  sec.querySelector('#paperColorInp').addEventListener('input', (e) => { p.color = e.target.value; debouncedRebuildSlice(); });
+  sec.querySelector('#paperGrainInp').addEventListener('input', (e) => { p.paperGrain = +e.target.value; sec.querySelector('#paperGrainVal').textContent = `${p.paperGrain}%`; debouncedRebuildSlice(); });
+}
+
+function renderVectorInspector(layer) {
+  const sec = document.createElement('div'); sec.className = 'section'; const p = layer.params;
+  sec.innerHTML = `
+    <div class="section-head"><span class="section-title">Vektorová stopa</span></div>
+    <div class="control-group"><label class="control-label" style="display:block; margin-bottom:4px;">GPX trasa</label><select id="vecTrackSel">${buildTrackSelectorHtml(p.trackId)}</select></div>
+    <div class="control-group"><div class="control-row"><label class="control-label">Hrúbka čiary</label><span class="control-val" id="vecWidthVal">${p.lineWidth ?? 1.5} px</span></div><input type="range" id="vecWidthInp" min="0.5" max="8" step="0.25" value="${p.lineWidth ?? 1.5}" /></div>
+    <div class="control-group"><div class="control-row"><label class="control-label">Režim farby</label><select id="vecColorMode" style="width:140px;"><option value="auto" ${p.colorMode !== 'custom' ? 'selected' : ''}>Auto kontrast</option><option value="custom" ${p.colorMode === 'custom' ? 'selected' : ''}>Vlastná farba</option></select></div>
+    <div class="control-row ${p.colorMode === 'custom' ? '' : 'hidden'}" id="vecColorRow"><label class="control-label">Farba čiary</label><input type="color" id="vecColorInp" value="${p.color || '#18181b'}" style="width:48px;height:24px;" /></div></div>
+    <label class="check-row"><input type="checkbox" id="vecMarkers" ${p.showMarkers !== false ? 'checked' : ''} />Zobraziť značky štartu a cieľa</label>
+  `;
+  el.layerInspector.appendChild(sec);
+  sec.querySelector('#vecTrackSel').addEventListener('change', (e) => { p.trackId = e.target.value || null; compositor.composeToDisplay(displayCtx, true); });
+  sec.querySelector('#vecWidthInp').addEventListener('input', (e) => { p.lineWidth = Number(e.target.value); sec.querySelector('#vecWidthVal').textContent = `${p.lineWidth} px`; compositor.composeToDisplay(displayCtx, true); });
+  sec.querySelector('#vecColorMode').addEventListener('change', (e) => { p.colorMode = e.target.value; sec.querySelector('#vecColorRow').classList.toggle('hidden', p.colorMode !== 'custom'); compositor.composeToDisplay(displayCtx, true); });
+  sec.querySelector('#vecColorInp').addEventListener('input', (e) => { p.color = e.target.value; compositor.composeToDisplay(displayCtx, true); });
+  sec.querySelector('#vecMarkers').addEventListener('change', (e) => { p.showMarkers = e.target.checked; compositor.composeToDisplay(displayCtx, true); });
+}
+
+function renderFooterInspector(layer) {
+  const sec = document.createElement('div'); sec.className = 'section'; const p = layer.params;
+  sec.innerHTML = `
+    <div class="section-head"><span class="section-title">Švajčiarska typografická pätka</span></div>
+    <div class="control-group"><label class="control-label" style="display:block; margin-bottom:4px;">Referenčná GPX trasa</label><select id="footTrackSel">${buildTrackSelectorHtml(p.trackId)}</select></div>
+    <div class="control-group"><label class="control-label" style="display:block; margin-bottom:4px;">Vlastný nadpis</label><input type="text" id="footTitleInp" value="${escapeHtml(p.customTitle || '')}" placeholder="Prázdne = názov GPX" /></div>
+    <label class="check-row"><input type="checkbox" id="footStats" ${p.showStats !== false ? 'checked' : ''} />Zobraziť výškový rozsah &amp; max. rýchlosť</label>
+  `;
+  el.layerInspector.appendChild(sec);
+  sec.querySelector('#footTrackSel').addEventListener('change', (e) => { p.trackId = e.target.value || null; compositor.composeToDisplay(displayCtx, true); });
+  sec.querySelector('#footTitleInp').addEventListener('input', (e) => { p.customTitle = e.target.value; compositor.composeToDisplay(displayCtx, true); });
+  sec.querySelector('#footStats').addEventListener('change', (e) => { p.showStats = e.target.checked; compositor.composeToDisplay(displayCtx, true); });
+}
+
+function updateExportInfoUI() {
+  const d = getExportDimensions(app.aspect, app.exportPreset);
+  const extra = d.dpi > 150 ? ` · fyzika @ ${d.simDpi} DPI + natívne ostré vektory & písmo` : '';
+  el.exportInfoText.textContent = `Výstup: ${d.outW} × ${d.outH} px (${d.desc}${extra})`;
+}
+
+async function runExportPng() {
+  if (app.isExporting) return;
+  app.isPlaying = false; updatePlayButton(); app.isExporting = true; app.cancelExportFlag = false;
+  el.renderOverlay.classList.remove('hidden'); el.btnCancelRender.classList.remove('hidden');
+  el.renderStatusText.textContent = 'Pripravujem B1 export (Web Worker)...'; el.renderBarFill.style.width = '3%';
+  updateHud();
+  try {
+    const dim = await compositor.exportHighRes(app.aspect, app.exportPreset, app.live.progress, {
+      onProgress: (pct, text) => { el.renderBarFill.style.width = `${clamp(pct, 0, 100)}%`; el.renderStatusText.textContent = text || `Renderujem B1 · ${pct}%`; },
+      isCancelled: () => app.cancelExportFlag
+    });
+    showToast(`Exportované PNG (${dim.outW}×${dim.outH} px).`);
+  } catch (err) {
+    showToast(err?.message === 'CANCELLED' ? 'Export B1 bol zrušený.' : `Chyba exportu: ${err?.message || 'skúste nižšie DPI'}`);
+  } finally {
+    app.isExporting = false; el.renderOverlay.classList.add('hidden'); el.btnCancelRender.classList.add('hidden'); updateHud();
+  }
+}
+
+function saveProjectJsonV4() {
+  const payload = {
+    app: 'strbina-gpx', version: 4, savedAt: new Date().toISOString(),
+    project: { aspect: app.aspect, exportPreset: app.exportPreset, showReticle: compositor.showReticle, liveSlice: app.liveSlice },
+    gpx: gpxStore.serialize(), layerStack: layerStack.serialize()
+  };
+  const url = URL.createObjectURL(new Blob([JSON.stringify(payload)], { type: 'application/json' }));
+  const a = document.createElement('a'); a.href = url; a.download = `strbina-v4-${slugify(gpxStore.getActive()?.name || 'projekt')}.json`;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 3000);
+  showToast('Projektová záloha JSON v4 bola uložená.');
+}
+
+function handleJsonLoad(file) {
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = async () => {
+    try {
+      const data = JSON.parse(String(reader.result || '{}'));
+      if (data.version >= 4 && data.gpx && data.layerStack) {
+        const tracks = (data.gpx.tracks || []).map(t => {
+          const ft = buildFullTrack(t.rawPts, t.name, t.id);
+          ft.cropStartM = t.cropStartM ?? 0; ft.cropEndM = t.cropEndM ?? ft.totalRoundedM; ft.curveSmooth = t.curveSmooth ?? 25;
+          return ft;
+        });
+        if (tracks.length === 0) throw new Error('Záloha neobsahuje GPX trasy.');
+        gpxStore.replaceAll(tracks, data.gpx.activeTrackId);
+        if (data.gpx.transform) gpxStore.updateTransform(data.gpx.transform, false);
+        layerStack.deserialize(data.layerStack);
+        if (data.project) {
+          app.aspect = data.project.aspect || 'b1-portrait'; app.exportPreset = data.project.exportPreset || 'b1-150';
+          compositor.showReticle = data.project.showReticle !== false; app.liveSlice = data.project.liveSlice !== false;
+        }
+      } else if (data.track && Array.isArray(data.track.rawPts)) {
+        const s = data.settings || {};
+        const ft = buildFullTrack(data.track.rawPts, data.track.name || 'Obnovená trasa');
+        ft.cropStartM = clamp(Number(s.cropStartM || 0), 0, Math.max(0, ft.totalRoundedM - 10));
+        ft.cropEndM = clamp(Number(s.cropEndM || ft.totalRoundedM), ft.cropStartM + 10, ft.totalRoundedM);
+        ft.curveSmooth = clamp(Math.round(Number(s.curveSmooth ?? 25)), 0, 100);
+        gpxStore.replaceAll([ft], ft.id);
+        gpxStore.updateTransform({
+          autoZoomCrop: s.autoZoomCrop !== false,
+          rotationDeg: ((Math.round(Number(s.rotationDeg || 0)) % 360) + 360) % 360,
+          trackZoom: clamp(Math.round(Number(s.trackZoom ?? 100)), 25, 400),
+          trackOffsetX: clamp(Math.round(Number(s.trackOffsetX || 0)), -80, 80),
+          trackOffsetY: clamp(Math.round(Number(s.trackOffsetY || 0)), -80, 80)
+        }, false);
+        app.aspect = s.aspect || 'b1-portrait'; app.exportPreset = s.exportPreset || 'b1-150';
+        compositor.showReticle = s.showReticle !== false;
+        layerStack.migrateFromV3(s, data.bgImage, ft.id);
+      } else throw new Error('Neznámy formát JSON zálohy.');
+
+      el.aspectSelect.value = app.aspect; el.exportPresetSelect.value = app.exportPreset;
+      el.showReticle.checked = compositor.showReticle; el.liveSliceToggle.checked = app.liveSlice;
+      el.liveSliceLabel.classList.toggle('on', app.liveSlice);
+      await persistTracksToIndexedDb();
+      syncTrackUi(); syncTransformUi(); renderLayerListUI(); renderLayerInspector(); updateExportInfoUI();
+      await rebuildScene({ runSliceIfEnabled: true });
+      showToast(`Projekt obnovený (v${data.version || 3}).`);
+    } catch (err) { showToast(`Chyba JSON: ${err.message}`); }
+  };
+  reader.readAsText(file);
+}
+
+async function handleGpxFiles(fileList) {
+  const files = Array.from(fileList || []);
+  let added = 0;
+  for (const file of files) {
+    try { gpxStore.addTrack(parseGpxXml(await file.text(), file.name), true); added += 1; }
+    catch (err) { showToast(`Chyba ${file.name}: ${err.message}`); }
+  }
+  if (added > 0) {
+    await persistTracksToIndexedDb();
+    syncTrackUi(); renderLayerInspector(); await rebuildScene({ runSliceIfEnabled: true });
+    showToast(added === 1 ? `Nahraná GPX trasa: ${gpxStore.getActive().name}` : `Nahraných ${added} GPX trás.`);
+  }
+}
+
+async function fetchDefaultPresetGpx() {
+  const resp = await fetch('./presets/default.gpx');
+  if (!resp.ok) throw new Error('Nepodarilo sa načítať presets/default.gpx');
+  return parseGpxXml(await resp.text(), 'default.gpx');
+}
+
+async function bootstrapTracks() {
+  const cached = await loadStoredTracks();
+  if (cached && cached.length > 0) {
+    try {
+      const restored = cached.map(t => {
+        const ft = buildFullTrack(t.rawPts, t.name, t.id);
+        ft.cropStartM = t.cropStartM ?? 0; ft.cropEndM = t.cropEndM ?? ft.totalRoundedM; ft.curveSmooth = t.curveSmooth ?? 25;
+        return ft;
+      });
+      gpxStore.replaceAll(restored, restored[0].id);
+      return;
+    } catch (_err) {}
+  }
+  const defTrack = await fetchDefaultPresetGpx();
+  gpxStore.replaceAll([defTrack], defTrack.id);
+}
+
+let lastFrameTime = performance.now();
+function animate(now) {
+  const dt = Math.min(0.06, Math.max(0.004, (now - lastFrameTime) / 1000));
+  lastFrameTime = now;
+
+  if (app.isPlaying && !app.isFinished && !app.isInstantRendering && !app.isExporting && compositor.primarySim) {
+    const sim = compositor.primarySim, primary = layerStack.getPrimarySlitLayer();
+    const track = gpxStore.getById(primary?.params?.trackId), cfg = sim.cfg;
+    const baseSpeed = 0.25 + ((cfg.scanSpeed ?? 45) / 100) * 3.8;
+    const isUnidir = cfg.scannerId === 'angled-linear' && cfg.scannerParams?.directionMode === 'unidirectional';
+    let driverFactor = 1.0, deltaCursor = 0;
+
+    if (isUnidir) {
+      const y = clamp(Math.floor(sim.cursor), 0, sim.H - 1);
+      if (cfg.speedDriver === 'geometry') driverFactor = lerp(1.85, 0.35, sim.rowDensity[y] || 0);
+      else if (cfg.speedDriver === 'gpx-speed') driverFactor = lerp(0.45, 1.85, sim.rowSpeed[y] || 0.5);
+      deltaCursor = baseSpeed * driverFactor * 85 * dt;
+    } else {
+      const pt = sim.points[clamp(Math.floor(sim.cursor), 0, Math.max(0, sim.points.length - 1))];
+      if (pt) {
+        if (cfg.speedDriver === 'geometry') driverFactor = lerp(1.55, 0.42, pt.nCurv || 0);
+        else if (cfg.speedDriver === 'gpx-speed') driverFactor = lerp(0.45, 1.85, pt.nSpeed ?? 0.5);
+      }
+      deltaCursor = baseSpeed * driverFactor * 42 * dt;
+    }
+    const res = stepSlitSimulation(sim, deltaCursor);
+    if (res) {
+      syncLiveFromStep(res, track);
+      if (res.isFinished) { app.isFinished = true; app.isPlaying = false; updatePlayButton(); }
+    }
+    compositor.composeToDisplay(displayCtx, true);
+    updateHud();
+  }
+  requestAnimationFrame(animate);
+}
+
+function bindEvents() {
+  el.sidebarTabs.addEventListener('click', (e) => {
+    const btn = e.target.closest('.sidebar-tab'); if (!btn) return;
+    el.sidebarTabs.querySelectorAll('.sidebar-tab').forEach(b => b.classList.toggle('active', b === btn));
+    document.querySelectorAll('.tab-pane').forEach(p => p.classList.toggle('active', p.id === `tab-${btn.dataset.tab}`));
+    if (btn.dataset.tab === 'gpx') drawCropProfile();
+  });
+
+  bus.on(EVENTS.LAYERS_CHANGED, () => { renderLayerListUI(); renderLayerInspector(); });
+  bus.on(EVENTS.LAYER_SELECTED, () => { renderLayerListUI(); renderLayerInspector(); });
+
+  el.btnAddLayer.addEventListener('click', () => {
+    layerStack.add(el.addLayerTypeSelect.value, { params: { trackId: gpxStore.getActive()?.id || null } });
+    rebuildScene({ runSliceIfEnabled: true });
+  });
+
+  el.gpxDropzone.addEventListener('click', () => { el.gpxFileInput.value = ''; el.gpxFileInput.click(); });
+  el.gpxFileInput.addEventListener('change', (e) => handleGpxFiles(e.target.files));
+  el.gpxDropzone.addEventListener('dragover', (e) => { e.preventDefault(); el.gpxDropzone.classList.add('dragover'); });
+  el.gpxDropzone.addEventListener('dragleave', () => el.gpxDropzone.classList.remove('dragover'));
+  el.gpxDropzone.addEventListener('drop', (e) => { e.preventDefault(); el.gpxDropzone.classList.remove('dragover'); handleGpxFiles(e.dataTransfer.files); });
+
+  el.btnLoadDefaultGpx.addEventListener('click', async () => {
+    try {
+      const ft = await fetchDefaultPresetGpx();
+      gpxStore.addTrack(ft, true); await persistTracksToIndexedDb();
+      syncTrackUi(); renderLayerInspector(); rebuildScene({ runSliceIfEnabled: true });
+      showToast(`Načítaná trasa: ${ft.name}`);
+    } catch (err) { showToast(err.message); }
+  });
+  el.btnClearCacheGpx.addEventListener('click', async () => { await clearStoredTracks(); showToast('IndexedDB cache GPX trás bola vymazaná.'); });
+
+  const applyCrop = (startM, endM, commit) => {
+    const trk = gpxStore.getActive(); if (!trk) return;
+    gpxStore.updateCrop(trk.id, startM, endM, commit); syncTrackUi();
+    if (commit) { persistTracksToIndexedDb(); rebuildScene({ runSliceIfEnabled: true }); }
+  };
+  el.cropStartSlider.addEventListener('input', (e) => { const t = gpxStore.getActive(); if (t) applyCrop(+e.target.value, Math.max(+e.target.value + 10, t.cropEndM), false); });
+  el.cropStartSlider.addEventListener('change', () => { persistTracksToIndexedDb(); rebuildScene({ runSliceIfEnabled: true }); });
+  el.cropEndSlider.addEventListener('input', (e) => { const t = gpxStore.getActive(); if (t) applyCrop(Math.min(t.cropStartM, +e.target.value - 10), +e.target.value, false); });
+  el.cropEndSlider.addEventListener('change', () => { persistTracksToIndexedDb(); rebuildScene({ runSliceIfEnabled: true }); });
+  el.cropStartInput.addEventListener('change', (e) => { const t = gpxStore.getActive(); if (t) applyCrop(Math.round(parseFloat(e.target.value || '0') * 1000), t.cropEndM, true); });
+  el.cropEndInput.addEventListener('change', (e) => { const t = gpxStore.getActive(); if (t) applyCrop(t.cropStartM, Math.round(parseFloat(e.target.value || '0') * 1000), true); });
+  el.btnStartMinus.addEventListener('click', () => { const t = gpxStore.getActive(); if (t) applyCrop(t.cropStartM - 10, t.cropEndM, true); });
+  el.btnStartPlus.addEventListener('click', () => { const t = gpxStore.getActive(); if (t) applyCrop(t.cropStartM + 10, t.cropEndM, true); });
+  el.btnEndMinus.addEventListener('click', () => { const t = gpxStore.getActive(); if (t) applyCrop(t.cropStartM, t.cropEndM - 10, true); });
+  el.btnEndPlus.addEventListener('click', () => { const t = gpxStore.getActive(); if (t) applyCrop(t.cropStartM, t.cropEndM + 10, true); });
+
+  let dragCrop = null;
+  el.cropProfileWrap.addEventListener('pointerdown', (e) => {
+    const t = gpxStore.getActive(); if (!t) return;
+    const rect = el.cropProfileWrap.getBoundingClientRect();
+    const clickM = clamp((e.clientX - rect.left) / rect.width, 0, 1) * t.totalRoundedM;
+    dragCrop = Math.abs(clickM - t.cropStartM) <= Math.abs(clickM - t.cropEndM) ? 'start' : 'end';
+    el.cropProfileWrap.setPointerCapture(e.pointerId);
+    if (dragCrop === 'start') applyCrop(clickM, Math.max(clickM + 10, t.cropEndM), false);
+    else applyCrop(Math.min(t.cropStartM, clickM - 10), clickM, false);
+  });
+  el.cropProfileWrap.addEventListener('pointermove', (e) => {
+    if (!dragCrop) return;
+    const t = gpxStore.getActive(); if (!t) return;
+    const rect = el.cropProfileWrap.getBoundingClientRect();
+    const m = clamp((e.clientX - rect.left) / rect.width, 0, 1) * t.totalRoundedM;
+    if (dragCrop === 'start') applyCrop(m, Math.max(m + 10, t.cropEndM), false);
+    else applyCrop(Math.min(t.cropStartM, m - 10), m, false);
+  });
+  const endCropDrag = () => { if (!dragCrop) return; dragCrop = null; persistTracksToIndexedDb(); rebuildScene({ runSliceIfEnabled: true }); };
+  el.cropProfileWrap.addEventListener('pointerup', endCropDrag);
+  el.cropProfileWrap.addEventListener('pointercancel', endCropDrag);
+
+  el.autoZoomCrop.addEventListener('change', (e) => { gpxStore.updateTransform({ autoZoomCrop: e.target.checked }); rebuildScene({ runSliceIfEnabled: true }); });
+  el.curveSmoothSlider.addEventListener('input', (e) => { const t = gpxStore.getActive(); if (!t) return; gpxStore.updateCurveSmooth(t.id, +e.target.value, false); el.curveSmoothVal.textContent = `${t.curveSmooth}%`; debouncedRebuildSlice(); });
+  el.curveSmoothSlider.addEventListener('change', () => { persistTracksToIndexedDb(); rebuildScene({ runSliceIfEnabled: true }); });
+
+  const applyRot = (deg, commit) => {
+    gpxStore.updateTransform({ rotationDeg: ((Math.round(deg) % 360) + 360) % 360 }, commit); syncTransformUi();
+    if (commit) rebuildScene({ runSliceIfEnabled: true }); else debouncedRebuildSlice();
+  };
+  el.rotSlider.addEventListener('input', (e) => applyRot(+e.target.value, false));
+  el.rotSlider.addEventListener('change', (e) => applyRot(+e.target.value, true));
+  el.rotInput.addEventListener('change', (e) => applyRot(parseInt(e.target.value || '0', 10), true));
+  el.rotPresets.addEventListener('click', (e) => { const b = e.target.closest('.rot-preset'); if (b) applyRot(Number(b.dataset.deg), true); });
+
+  const applyTf = (patch, commit) => {
+    gpxStore.updateTransform(patch, commit); syncTransformUi();
+    if (commit) rebuildScene({ runSliceIfEnabled: true }); else debouncedRebuildSlice();
+  };
+  el.trackZoomSlider.addEventListener('input', (e) => applyTf({ trackZoom: clamp(Math.round(+e.target.value), 25, 400) }, false));
+  el.trackZoomSlider.addEventListener('change', (e) => applyTf({ trackZoom: clamp(Math.round(+e.target.value), 25, 400) }, true));
+  el.trackZoomInput.addEventListener('change', (e) => applyTf({ trackZoom: clamp(Math.round(parseFloat(e.target.value || '100')), 25, 400) }, true));
+  el.trackZoomPresets.addEventListener('click', (e) => { const b = e.target.closest('.tz-preset'); if (b) applyTf({ trackZoom: Number(b.dataset.zoom) }, true); });
+  el.trackOffsetXSlider.addEventListener('input', (e) => applyTf({ trackOffsetX: clamp(Math.round(+e.target.value), -80, 80) }, false));
+  el.trackOffsetXSlider.addEventListener('change', () => rebuildScene({ runSliceIfEnabled: true }));
+  el.trackOffsetYSlider.addEventListener('input', (e) => applyTf({ trackOffsetY: clamp(Math.round(+e.target.value), -80, 80) }, false));
+  el.trackOffsetYSlider.addEventListener('change', () => rebuildScene({ runSliceIfEnabled: true }));
+  el.btnResetTrackTransform.addEventListener('click', () => applyTf({ trackZoom: 100, trackOffsetX: 0, trackOffsetY: 0 }, true));
+
+  el.aspectSelect.addEventListener('change', (e) => { app.aspect = e.target.value; updateExportInfoUI(); rebuildScene({ runSliceIfEnabled: true }); });
+  el.exportPresetSelect.addEventListener('change', (e) => { app.exportPreset = e.target.value; updateExportInfoUI(); });
+  el.showReticle.addEventListener('change', (e) => { compositor.showReticle = e.target.checked; compositor.composeToDisplay(displayCtx, true); });
+
+  el.btnToggleSidebar.addEventListener('click', () => el.sidebar.classList.toggle('collapsed'));
+  el.btnPlayPause.addEventListener('click', async () => {
+    if (app.isExporting || app.isInstantRendering) return;
+    if (app.isFinished || !compositor.primarySim) { await rebuildScene({ runSliceIfEnabled: false }); app.isPlaying = true; }
+    else app.isPlaying = !app.isPlaying;
+    updatePlayButton(); updateHud();
+  });
+  el.btnInstant.addEventListener('click', () => runInstantRender(1.0));
+  el.btnReset.addEventListener('click', async () => { app.isPlaying = false; updatePlayButton(); await rebuildScene({ runSliceIfEnabled: false }); });
+  el.liveSliceToggle.addEventListener('change', (e) => {
+    app.liveSlice = e.target.checked; el.liveSliceLabel.classList.toggle('on', app.liveSlice);
+    savePrefs({ liveSlice: app.liveSlice });
+    if (app.liveSlice && !app.isPlaying) rebuildScene({ runSliceIfEnabled: true });
+  });
+  el.scrubberSlider.addEventListener('change', (e) => runInstantRender(clamp(+e.target.value / 1000, 0, 1)));
+
+  el.btnSaveJson.addEventListener('click', saveProjectJsonV4);
+  el.btnSaveJsonSide.addEventListener('click', saveProjectJsonV4);
+  const openJson = () => { el.jsonFileInput.value = ''; el.jsonFileInput.click(); };
+  el.btnLoadJson.addEventListener('click', openJson); el.btnLoadJsonSide.addEventListener('click', openJson);
+  el.jsonFileInput.addEventListener('change', (e) => handleJsonLoad(e.target.files[0]));
+  el.btnExportTop.addEventListener('click', runExportPng); el.btnExportSidebar.addEventListener('click', runExportPng);
+  el.btnCancelRender.addEventListener('click', () => { app.cancelExportFlag = true; });
+
+  el.canvasStage.addEventListener('wheel', (e) => { e.preventDefault(); setViewZoom(app.viewZoom * (e.deltaY < 0 ? 1.14 : (1 / 1.14)), e.clientX, e.clientY); }, { passive: false });
+  let isPanning = false, pSX = 0, pSY = 0, pIX = 0, pIY = 0;
+  el.canvasStage.addEventListener('pointerdown', (e) => {
+    if (e.target.closest('.zoom-controls') || e.target.closest('.render-overlay')) return;
+    isPanning = true; pSX = e.clientX; pSY = e.clientY; pIX = app.viewPanX; pIY = app.viewPanY;
+    el.canvasStage.classList.add('panning'); el.canvasStage.setPointerCapture(e.pointerId);
+  });
+  el.canvasStage.addEventListener('pointermove', (e) => { if (!isPanning) return; app.viewPanX = pIX + (e.clientX - pSX); app.viewPanY = pIY + (e.clientY - pSY); applyCanvasTransform(); });
+  const endPan = () => { isPanning = false; el.canvasStage.classList.remove('panning'); };
+  el.canvasStage.addEventListener('pointerup', endPan); el.canvasStage.addEventListener('pointercancel', endPan);
+  el.canvasStage.addEventListener('dblclick', (e) => { if (!e.target.closest('.zoom-controls')) resetViewZoom(); });
+  el.btnZoomOut.addEventListener('click', () => setViewZoom(app.viewZoom / 1.25));
+  el.btnZoomIn.addEventListener('click', () => setViewZoom(app.viewZoom * 1.25));
+  el.btnZoomReset.addEventListener('click', resetViewZoom); el.btnZoomFit.addEventListener('click', resetViewZoom);
+
+  window.addEventListener('keydown', (e) => {
+    if (['INPUT', 'SELECT', 'TEXTAREA'].includes(e.target.tagName)) return;
+    if (e.code === 'Space') { e.preventDefault(); el.btnPlayPause.click(); }
+    else if (e.key === 'r' || e.key === 'R') el.btnReset.click();
+    else if (e.key === '+' || e.key === '=') setViewZoom(app.viewZoom * 1.2);
+    else if (e.key === '-') setViewZoom(app.viewZoom / 1.2);
+    else if (e.key === '0') resetViewZoom();
+  });
+  window.addEventListener('resize', drawCropProfile);
+}
+
+async function init() {
+  bindEvents();
+  const prefs = await loadPrefs();
+  if (prefs && typeof prefs.liveSlice === 'boolean') {
+    app.liveSlice = prefs.liveSlice; el.liveSliceToggle.checked = app.liveSlice; el.liveSliceLabel.classList.toggle('on', app.liveSlice);
+  }
+  await bootstrapTracks();
+  layerStack.initDefaultStack(gpxStore.getActive()?.id || null);
+  syncTrackUi(); syncTransformUi(); renderLayerListUI(); renderLayerInspector(); updateExportInfoUI(); applyCanvasTransform();
+  await rebuildScene({ runSliceIfEnabled: true });
+  requestAnimationFrame(animate);
+}
+
+init();

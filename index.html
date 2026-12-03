@@ -1,0 +1,271 @@
+<!DOCTYPE html>
+<html lang="sk">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ŠTRBINA // GPX v2 — Modulárne generatívne štúdio</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="./styles/tokens.css" />
+  <link rel="stylesheet" href="./styles/layout.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar" id="sidebar">
+      <div class="sidebar-header">
+        <div class="brand">
+          <div class="brand-title"><span class="brand-dot"></span>ŠTRBINA // GPX <span style="color:var(--accent)">v2</span></div>
+          <div class="brand-sub">Modulárne generatívne štúdio (ISO B1)</div>
+        </div>
+        <span class="badge" id="fullTrackLen">0.00 km</span>
+      </div>
+
+      <nav class="sidebar-tabs" id="sidebarTabs">
+        <button class="sidebar-tab active" data-tab="gpx">01 GPX</button>
+        <button class="sidebar-tab" data-tab="layers">02 Vrstvy</button>
+        <button class="sidebar-tab" data-tab="export">03 B1 Export</button>
+      </nav>
+
+      <div class="sidebar-scroll">
+        <!-- TAB 1: GPX -->
+        <div class="tab-pane active" id="tab-gpx">
+          <div class="section">
+            <div class="section-head">
+              <span class="section-title"><span class="section-num">01</span>Multi-GPX trasy</span>
+              <span class="badge" id="hrStatusBadge">HR: —</span>
+            </div>
+
+            <div class="dropzone" id="gpxDropzone">
+              <div class="dropzone-title">Nahrať .GPX súbory (klikni alebo pretiahni)</div>
+              <div class="dropzone-sub">Podpora viacerých trás · IndexedDB auto-obnovenie</div>
+              <input type="file" id="gpxFileInput" accept=".gpx,application/gpx+xml,text/xml" multiple class="hidden" />
+            </div>
+
+            <div class="track-list" id="trackList"></div>
+
+            <div class="grid-2">
+              <button id="btnLoadDefaultGpx" class="sm">↺ Predvolené GPX</button>
+              <button id="btnClearCacheGpx" class="sm">✕ Vymazať cache</button>
+            </div>
+          </div>
+
+          <div class="section">
+            <div class="section-head">
+              <span class="section-title"><span class="section-num">02</span>Orez trasy (presnosť 10 m)</span>
+              <span class="control-val" id="cropSpanLabel">0.00 – 0.00 km</span>
+            </div>
+
+            <div class="crop-profile-wrap" id="cropProfileWrap" title="Ťahaj ľavú alebo pravú hranicu pre orez trasy">
+              <canvas id="cropCanvas"></canvas>
+            </div>
+
+            <div class="crop-nudge-grid">
+              <div class="crop-box">
+                <div class="crop-box-head"><span>Od (km)</span><span class="mono-small" id="cropStartMeters">0 m</span></div>
+                <input type="number" id="cropStartInput" min="0" step="0.01" value="0.00" aria-label="Začiatok orezu v km" />
+                <div class="crop-nudge-row"><button id="btnStartMinus">-10m</button><button id="btnStartPlus">+10m</button></div>
+              </div>
+              <div class="crop-box">
+                <div class="crop-box-head"><span>Po (km)</span><span class="mono-small" id="cropEndMeters">0 m</span></div>
+                <input type="number" id="cropEndInput" min="0.01" step="0.01" value="1.00" aria-label="Koniec orezu v km" />
+                <div class="crop-nudge-row"><button id="btnEndMinus">-10m</button><button id="btnEndPlus">+10m</button></div>
+              </div>
+            </div>
+
+            <div class="control-group" style="margin-top: 8px;">
+              <input type="range" id="cropStartSlider" min="0" max="1000" step="10" value="0" aria-label="Začiatok orezu" />
+              <input type="range" id="cropEndSlider" min="10" max="1000" step="10" value="1000" style="margin-top: 6px;" aria-label="Koniec orezu" />
+            </div>
+
+            <label class="check-row"><input type="checkbox" id="autoZoomCrop" checked />Auto-zoom na vyrezaný úsek</label>
+
+            <div class="control-group control-divider">
+              <div class="control-row">
+                <label class="control-label" for="curveSmoothSlider">Vyhladenie GPX krivky (3-prechodové)</label>
+                <span class="control-val" id="curveSmoothVal">25%</span>
+              </div>
+              <input type="range" id="curveSmoothSlider" min="0" max="100" step="1" value="25" />
+            </div>
+          </div>
+
+          <div class="section">
+            <div class="section-head">
+              <span class="section-title"><span class="section-num">03</span>Transformácia GPX v plátne</span>
+              <span class="mono-small" id="rotVal">0°</span>
+            </div>
+
+            <div class="control-group">
+              <div class="control-row"><label class="control-label" for="rotSlider">Rotácia GPX (krok 1°)</label></div>
+              <div class="rot-row">
+                <input type="range" id="rotSlider" min="0" max="359" step="1" value="0" />
+                <input type="number" id="rotInput" min="0" max="359" step="1" value="0" aria-label="Rotácia v stupňoch" />
+              </div>
+              <div class="grid-4" id="rotPresets">
+                <button class="rot-preset active" data-deg="0">0°</button>
+                <button class="rot-preset" data-deg="90">90°</button>
+                <button class="rot-preset" data-deg="180">180°</button>
+                <button class="rot-preset" data-deg="270">270°</button>
+              </div>
+            </div>
+
+            <div class="control-group control-divider">
+              <div class="control-row">
+                <label class="control-label" for="trackZoomSlider">Zoom trasy v plátne</label>
+                <span class="control-val" id="trackZoomVal">100%</span>
+              </div>
+              <div class="rot-row">
+                <input type="range" id="trackZoomSlider" min="25" max="400" step="1" value="100" />
+                <input type="number" id="trackZoomInput" min="25" max="400" step="1" value="100" aria-label="Zoom trasy" />
+              </div>
+              <div class="grid-4" id="trackZoomPresets">
+                <button class="tz-preset" data-zoom="50">50%</button>
+                <button class="tz-preset active" data-zoom="100">100%</button>
+                <button class="tz-preset" data-zoom="150">150%</button>
+                <button class="tz-preset" data-zoom="220">220%</button>
+              </div>
+
+              <div class="offset-grid">
+                <div>
+                  <div class="control-row"><label class="control-label" for="trackOffsetXSlider">Posun X</label><span class="control-val" id="trackOffsetXVal">0%</span></div>
+                  <input type="range" id="trackOffsetXSlider" min="-80" max="80" step="1" value="0" />
+                </div>
+                <div>
+                  <div class="control-row"><label class="control-label" for="trackOffsetYSlider">Posun Y</label><span class="control-val" id="trackOffsetYVal">0%</span></div>
+                  <input type="range" id="trackOffsetYSlider" min="-80" max="80" step="1" value="0" />
+                </div>
+              </div>
+              <button id="btnResetTrackTransform" style="width: 100%; margin-top: 7px;">⌖ Vycentrovať trasu (100%)</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- TAB 2: VRSTVY -->
+        <div class="tab-pane" id="tab-layers">
+          <div class="section">
+            <div class="section-head">
+              <span class="section-title"><span class="section-num">04</span>Zásobník vrstiev (zhora nadol)</span>
+              <span class="badge" id="layerCountBadge">4</span>
+            </div>
+            <div class="layer-list" id="layerList"></div>
+            <div class="add-layer-bar">
+              <select id="addLayerTypeSelect" aria-label="Typ novej vrstvy">
+                <option value="slit">+ Štrbina (GPX)</option>
+                <option value="terrain">+ GPS Reliéf (AWS DEM)</option>
+                <option value="image">+ Podkladové PNG / JPG</option>
+                <option value="vector">+ Vektorová stopa</option>
+                <option value="paper">+ Papier / Pozadie</option>
+                <option value="footer">+ Švajčiarska pätka</option>
+              </select>
+              <button id="btnAddLayer" class="primary sm">Pridať</button>
+            </div>
+          </div>
+          <div id="layerInspector"></div>
+        </div>
+
+        <!-- TAB 3: EXPORT -->
+        <div class="tab-pane" id="tab-export">
+          <div class="section">
+            <div class="section-head">
+              <span class="section-title"><span class="section-num">05</span>Formát &amp; Tlačový export (B1)</span>
+            </div>
+            <div class="control-group">
+              <label class="control-label" for="aspectSelect" style="display:block; margin-bottom:5px;">Formát / Pomer strán</label>
+              <select id="aspectSelect">
+                <option value="b1-portrait">ISO B1 Na výšku (707 × 1000 mm)</option>
+                <option value="b1-landscape">ISO B1 Na šírku (1000 × 707 mm)</option>
+                <option value="poster-4-5">Plagát 4 : 5</option>
+                <option value="square">Štvorec 1 : 1</option>
+                <option value="cinema-16-9">Širokouhlý 16 : 9</option>
+              </select>
+            </div>
+            <div class="control-group">
+              <label class="control-label" for="exportPresetSelect" style="display:block; margin-bottom:5px;">Rozlíšenie exportu PNG (Web Worker)</label>
+              <select id="exportPresetSelect">
+                <option value="preview-1x">Náhľad 1× (rýchly export)</option>
+                <option value="b1-72">B1 · 72 DPI (web / korektúra)</option>
+                <option value="b1-100">B1 · 100 DPI (plagát draft)</option>
+                <option value="b1-150" selected>B1 · 150 DPI (tlač — natívna štrbina)</option>
+                <option value="b1-200">B1 · 200 DPI (tlač + ostré vektory)</option>
+                <option value="b1-300">B1 · 300 DPI (fine-art tlač B1)</option>
+              </select>
+            </div>
+            <div class="mono-small" id="exportInfoText" style="margin-bottom: 10px; line-height: 1.45;">Výstup: 4175 × 5906 px</div>
+            <button class="primary" id="btnExportSidebar" style="width: 100%;">↓ Exportovať PNG vo vysokom rozlíšení</button>
+            <label class="check-row" style="margin-top: 10px;"><input type="checkbox" id="showReticle" checked />Zobraziť živú líniu štrbiny (len v náhľade)</label>
+          </div>
+
+          <div class="section">
+            <div class="section-head"><span class="section-title"><span class="section-num">06</span>Projektová záloha (JSON v4 / v3)</span></div>
+            <div class="mono-small" style="margin-bottom: 8px; line-height: 1.4;">Ukladá všetky GPX trasy, zásobník vrstiev, palety aj nahrané podkladové PNG. Spätne kompatibilné s v3 zálohami.</div>
+            <div class="grid-2">
+              <button id="btnSaveJsonSide">↓ Uložiť JSON v4</button>
+              <button id="btnLoadJsonSide">↑ Nahrať JSON</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </aside>
+
+    <main class="workspace">
+      <div class="toolbar">
+        <div class="toolbar-group">
+          <button id="btnToggleSidebar" title="Skryť/zobraziť panel">☰</button>
+          <button class="primary" id="btnPlayPause" title="Medzerník (Space)">▶ Spustiť</button>
+          <button id="btnInstant" title="Okamžite vyrenderovať celý prechod">⚡ Celý render</button>
+          <button id="btnReset" title="Reštartovať plátno">↺ Reštart</button>
+          <label class="live-pill on" id="liveSliceLabel" title="Pri zmene posuvníkov okamžite vyrenderuje krátky kúsok GPX trasy">
+            <input type="checkbox" id="liveSliceToggle" checked />Živý kúsok
+          </label>
+        </div>
+
+        <div class="scrubber-wrap" title="Posuvník priebehu skenovania">
+          <input type="range" id="scrubberSlider" min="0" max="1000" value="0" aria-label="Priebeh skenovania" />
+          <span class="mono-small" id="scrubberPct" style="min-width: 34px; text-align:right;">0%</span>
+        </div>
+
+        <div class="toolbar-group">
+          <button id="btnSaveJson" title="Uložiť celý projekt (JSON v4)">↓ JSON</button>
+          <button id="btnLoadJson" title="Nahrať projekt (JSON v4 / v3)">↑ JSON</button>
+          <input type="file" id="jsonFileInput" accept=".json,application/json" class="hidden" />
+          <button class="primary" id="btnExportTop" title="Exportovať PNG podľa zvoleného B1 rozlíšenia">↓ PNG</button>
+        </div>
+      </div>
+
+      <div class="canvas-stage" id="canvasStage">
+        <div class="poster-frame" id="posterFrame">
+          <canvas id="displayCanvas"></canvas>
+          <div class="render-overlay hidden" id="renderOverlay">
+            <span class="mono-small" style="color: var(--text-main);" id="renderStatusText">Renderujem 0%...</span>
+            <div class="render-bar"><div class="render-bar-fill" id="renderBarFill"></div></div>
+            <button id="btnCancelRender" class="hidden" style="margin-top: 4px;">✕ Zrušiť export</button>
+          </div>
+        </div>
+
+        <div class="zoom-controls" title="Zoom plátna (koliesko myši + ťahanie pre posun, dvojklik = reset)">
+          <button id="btnZoomOut" title="Oddialiť plátno">−</button>
+          <button id="btnZoomReset" title="Resetovať zoom plátna na 100%">100%</button>
+          <button id="btnZoomIn" title="Priblížiť plátno">+</button>
+          <button id="btnZoomFit" title="Prispôsobiť do okna">Fit</button>
+        </div>
+      </div>
+
+      <footer class="hud">
+        <div class="hud-items">
+          <span class="hud-dir" id="hudDir">↓ NADOL</span>
+          <span class="hud-item">KM: <strong id="hudKm">0.00 / 0.00</strong></span>
+          <span class="hud-item">RÝCH: <strong id="hudSpeed">0.0 km/h</strong></span>
+          <span class="hud-item">SKLON: <strong id="hudGrade">0.0%</strong></span>
+          <span class="hud-item">VÝŠKA: <strong id="hudEle">0 m</strong></span>
+          <span class="hud-item">TEP: <strong id="hudHr">—</strong></span>
+          <span class="hud-item">ŤAH: <strong id="hudRet">84%</strong></span>
+        </div>
+        <span class="hud-item">STAV: <strong id="hudStatus">PRIPRAVENÉ</strong></span>
+      </footer>
+    </main>
+  </div>
+
+  <div class="toast" id="toast"></div>
+  <script type="module" src="./main.js"></script>
+</body>
+</html>
