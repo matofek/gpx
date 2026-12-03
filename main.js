@@ -28,9 +28,17 @@ regAngledLinear(registry); regNormalArc(registry);
 regTerrain(registry);
 
 const app = {
-  aspect: 'b1-portrait', exportPreset: 'b1-150', liveSlice: true, liveSliceFrac: 0.24,
-  isPlaying: false, isFinished: false, isInstantRendering: false, isExporting: false, cancelExportFlag: false,
-  viewZoom: 1.0, viewPanX: 0, viewPanY: 0,
+  aspect: 'b1-portrait',
+  exportPreset: 'b1-150',
+  liveSlice: true,
+  liveSliceFrac: 0.24,
+  isPlaying: false,
+  isInstantRendering: false,
+  isExporting: false,
+  cancelExportFlag: false,
+  viewZoom: 1.0,
+  viewPanX: 0,
+  viewPanY: 0,
   live: { dirText: '↓ NADOL', isReversed: false, km: 0, totalKm: 0, speed: 0, grade: 0, ele: 0, hr: null, retPct: 84, progress: 0 }
 };
 
@@ -83,11 +91,47 @@ function escapeHtml(s) {
   return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
 
+function getActiveSlitPair() {
+  const layer = layerStack.getPrimarySlitLayer();
+  const entry = layer ? compositor.getSlitEntry(layer.id) : null;
+  return { layer, entry };
+}
+
 function updatePlayButton() {
-  el.btnPlayPause.textContent = app.isPlaying ? '⏸ Pauza' : (app.isFinished ? '↺ Znova' : '▶ Spustiť');
+  const { entry } = getActiveSlitPair();
+  const finished = !!entry?.sim?.isFinished;
+  el.btnPlayPause.textContent = app.isPlaying ? '⏸ Pauza' : (finished ? '↺ Znova' : '▶ Spustiť');
+}
+
+function syncHudFromActiveSlit() {
+  const { layer, entry } = getActiveSlitPair();
+  const track = gpxStore.getById(layer?.params?.trackId);
+  app.live.totalKm = track?.activeCropped ? track.activeCropped.lengthM / 1000 : 0;
+
+  if (entry && entry.sim) {
+    app.live.progress = entry.progress;
+    app.live.retPct = entry.sim.lastRetPct ?? (layer?.params?.retention ?? 84);
+    app.live.dirText = entry.sim.dirText || '↓ NADOL';
+    app.live.isReversed = !!entry.sim.isReversed;
+    const pt = entry.sim.prevBlade?.pt;
+    if (pt && track?.activeCropped) {
+      app.live.km = Math.max(0, (pt.distM - track.activeCropped.startM) / 1000);
+      app.live.speed = pt.speed; app.live.grade = pt.grade;
+      app.live.ele = pt.eleSmooth; app.live.hr = pt.hr;
+    } else if (!entry.hasRendered) {
+      app.live.km = 0;
+    }
+  } else {
+    app.live.progress = 0;
+    app.live.km = 0;
+  }
+  updatePlayButton();
+  updateHud();
 }
 
 function updateHud() {
+  const { entry } = getActiveSlitPair();
+  const finished = !!entry?.sim?.isFinished;
   el.hudDir.textContent = app.live.dirText;
   el.hudDir.classList.toggle('rev', app.live.isReversed);
   el.hudKm.textContent = `${app.live.km.toFixed(2)} / ${app.live.totalKm.toFixed(2)}`;
@@ -96,14 +140,16 @@ function updateHud() {
   el.hudEle.textContent = `${Math.round(app.live.ele)} m`;
   el.hudHr.textContent = app.live.hr !== null ? `${Math.round(app.live.hr)} bpm` : '—';
   el.hudRet.textContent = `${app.live.retPct}%`;
+
   const pct = Math.round(app.live.progress * 100);
   el.scrubberSlider.value = Math.round(app.live.progress * 1000);
   el.scrubberPct.textContent = `${pct}%`;
 
   if (app.isExporting) el.hudStatus.textContent = 'EXPORTUJEM B1 (WORKER)';
   else if (app.isPlaying) el.hudStatus.textContent = `SKENUJEM (${pct}%)`;
-  else if (app.isFinished) el.hudStatus.textContent = 'DOKONČENÉ (100%)';
-  else el.hudStatus.textContent = pct === 0 ? 'PRIPRAVENÉ' : `PAUZA (${pct}%)`;
+  else if (finished) el.hudStatus.textContent = 'ULOŽENÉ VO VRSTVE (100%)';
+  else if (entry?.isLiveSlice) el.hudStatus.textContent = `ŽIVÝ KÚSOK (${pct}%)`;
+  else el.hudStatus.textContent = pct === 0 ? 'PRIPRAVENÉ' : `ULOŽENÉ (${pct}%)`;
 }
 
 function syncLiveFromStep(res, track) {
@@ -142,39 +188,99 @@ function setViewZoom(nextZoom, anchorX = null, anchorY = null) {
 
 function resetViewZoom() { app.viewZoom = 1.0; app.viewPanX = 0; app.viewPanY = 0; applyCanvasTransform(); }
 
-let rebuildToken = 0;
-async function rebuildScene({ runSliceIfEnabled = false } = {}) {
-  const token = ++rebuildToken;
-  const asp = ASPECTS[app.aspect] || ASPECTS['b1-portrait'];
-  if (el.displayCanvas.width !== asp.w || el.displayCanvas.height !== asp.h) {
-    el.displayCanvas.width = asp.w; el.displayCanvas.height = asp.h;
-  }
-  app.isFinished = false;
-  await compositor.rebuildPreview(app.aspect, (msg) => { if (msg) el.hudStatus.textContent = msg; });
-  if (token !== rebuildToken) return;
-
-  const primary = layerStack.getPrimarySlitLayer();
-  const track = gpxStore.getById(primary?.params?.trackId);
-  app.live.totalKm = track?.activeCropped ? track.activeCropped.lengthM / 1000 : 0;
-  app.live.km = 0; app.live.progress = 0;
-
-  if (runSliceIfEnabled && app.liveSlice && compositor.primarySim) {
-    runFastLiveSlice(app.liveSliceFrac);
-  } else {
-    compositor.composeToDisplay(displayCtx, true);
-    updateHud();
+/* ==========================================================================
+ * 3. NEDEŠTRUKTÍVNA SPRÁVA SCÉNY, REBUILD JEDNEJ ŠTRBINY & RENDER
+ * ========================================================================== */
+function ensureDisplayCanvasSize() {
+  compositor.setAspect(app.aspect);
+  if (el.displayCanvas.width !== compositor.W || el.displayCanvas.height !== compositor.H) {
+    el.displayCanvas.width = compositor.W;
+    el.displayCanvas.height = compositor.H;
   }
 }
 
-const debouncedRebuildSlice = debounce(() => {
-  if (!app.isPlaying && !app.isExporting) rebuildScene({ runSliceIfEnabled: true });
+/**
+ * Nedeštruktívne prekreslenie (viditeľnosť, krytie, blendMode, poradie, nové statické vrstvy).
+ * NIKDY nevymaže už vyrenderované vrstvy Štrbina!
+ */
+let refreshToken = 0;
+async function refreshDisplayPreservingSlits({ refreshLiveSliceIfUncommitted = false } = {}) {
+  const token = ++refreshToken;
+  ensureDisplayCanvasSize();
+  await compositor.ensureAllLayersReady((msg) => { if (msg) el.hudStatus.textContent = msg; });
+  if (token !== refreshToken) return;
+
+  if (refreshLiveSliceIfUncommitted && app.liveSlice) {
+    const { layer, entry } = getActiveSlitPair();
+    if (layer && layer.visible && entry && (!entry.hasRendered || entry.isLiveSlice)) {
+      await rebuildSlitLayer(layer.id, { runSliceIfEnabled: true });
+      return;
+    }
+  }
+
+  compositor.composeToDisplay(displayCtx, true);
+  syncHudFromActiveSlit();
+}
+
+/**
+ * Rebuilduje IBA JEDNU vrstvu Štrbina (pri zmene jej vlastných parametrov alebo pri Reštarte).
+ * Ostatné vrstvy Štrbina v zásobníku zostávajú 100 % uložené!
+ */
+async function rebuildSlitLayer(layerId, { runSliceIfEnabled = false } = {}) {
+  ensureDisplayCanvasSize();
+  const entry = await compositor.initSlitLayer(layerId, {
+    forceReset: true,
+    onStatus: (msg) => { if (msg) el.hudStatus.textContent = msg; }
+  });
+
+  if (entry && runSliceIfEnabled && app.liveSlice) {
+    runFastLiveSliceOnEntry(entry, app.liveSliceFrac);
+  } else {
+    compositor.composeToDisplay(displayCtx, true);
+    syncHudFromActiveSlit();
+  }
+}
+
+/**
+ * Globálny rebuild pri zmene GPX geometrie (orez, rotácia, zoom trasy, formát plátna).
+ */
+async function rebuildAllLayers({ runSliceIfEnabled = false } = {}) {
+  app.isPlaying = false;
+  ensureDisplayCanvasSize();
+  compositor.invalidateAll();
+  await compositor.ensureAllLayersReady((msg) => { if (msg) el.hudStatus.textContent = msg; });
+
+  const { entry } = getActiveSlitPair();
+  if (entry && runSliceIfEnabled && app.liveSlice) {
+    runFastLiveSliceOnEntry(entry, app.liveSliceFrac);
+  } else {
+    compositor.composeToDisplay(displayCtx, true);
+    syncHudFromActiveSlit();
+  }
+}
+
+const debouncedRebuildActiveSlit = debounce(() => {
+  if (app.isPlaying || app.isExporting) return;
+  const { layer } = getActiveSlitPair();
+  if (layer) rebuildSlitLayer(layer.id, { runSliceIfEnabled: true });
 }, 90);
 
-function runFastLiveSlice(frac = 0.24) {
-  const sim = compositor.primarySim;
-  if (!sim) { compositor.composeToDisplay(displayCtx, true); return; }
-  const primary = layerStack.getPrimarySlitLayer();
-  const track = gpxStore.getById(primary?.params?.trackId);
+const debouncedRebuildAll = debounce(() => {
+  if (!app.isPlaying && !app.isExporting) rebuildAllLayers({ runSliceIfEnabled: true });
+}, 90);
+
+const debouncedRefreshStatic = debounce(() => {
+  if (!app.isPlaying && !app.isExporting) refreshDisplayPreservingSlits({ refreshLiveSliceIfUncommitted: true });
+}, 90);
+
+function runFastLiveSliceOnEntry(entry, frac = 0.24) {
+  if (!entry || !entry.sim) {
+    compositor.composeToDisplay(displayCtx, true);
+    return;
+  }
+  const sim = entry.sim;
+  const layer = layerStack.getById(entry.layerId);
+  const track = gpxStore.getById(layer?.params?.trackId);
   const targetC = clamp(frac, 0.04, 1.0) * getScannerMaxCursor(sim, sim.scanner);
   const isUnidir = sim.cfg.scannerId === 'angled-linear' && sim.cfg.scannerParams?.directionMode === 'unidirectional';
   const stepSize = isUnidir ? 5 : 3.2;
@@ -184,51 +290,80 @@ function runFastLiveSlice(frac = 0.24) {
   while (sim.cursor < targetC - 0.01 && !sim.isFinished && performance.now() - t0 < 130) {
     lastRes = stepSlitSimulation(sim, Math.min(stepSize, targetC - sim.cursor));
   }
+  entry.isLiveSlice = true;
+  compositor.syncSlitCanvases(entry);
   if (lastRes) syncLiveFromStep(lastRes, track);
   compositor.composeToDisplay(displayCtx, true);
+  updatePlayButton();
   updateHud();
 }
 
 async function runInstantRender(targetFrac = 1.0) {
   if (app.isExporting) return;
-  app.isPlaying = false; updatePlayButton();
-  await rebuildScene({ runSliceIfEnabled: false });
-
-  const sim = compositor.primarySim;
-  if (!sim) { compositor.composeToDisplay(displayCtx, true); return; }
-
   const primary = layerStack.getPrimarySlitLayer();
-  const track = gpxStore.getById(primary?.params?.trackId);
-  const targetCursor = clamp(targetFrac, 0, 1) * getScannerMaxCursor(sim, sim.scanner);
-  if (targetCursor <= 0.01) { compositor.composeToDisplay(displayCtx, true); updateHud(); return; }
+  if (!primary) {
+    showToast('V zásobníku nie je žiadna vrstva Štrbina.');
+    return;
+  }
+  if (!primary.visible) {
+    layerStack.update(primary.id, { visible: true }, true);
+  }
 
+  app.isPlaying = false;
+  updatePlayButton();
+
+  ensureDisplayCanvasSize();
+  const entry = await compositor.initSlitLayer(primary.id, { forceReset: true });
+  if (!entry || !entry.sim) return;
+
+  const sim = entry.sim;
+  const track = gpxStore.getById(primary.params?.trackId);
+  const targetCursor = clamp(targetFrac, 0, 1) * getScannerMaxCursor(sim, sim.scanner);
+  if (targetCursor <= 0.01) {
+    compositor.composeToDisplay(displayCtx, true);
+    syncHudFromActiveSlit();
+    return;
+  }
+
+  entry.isLiveSlice = false;
   app.isInstantRendering = true;
-  el.renderOverlay.classList.remove('hidden'); el.btnCancelRender.classList.add('hidden');
-  el.renderStatusText.textContent = 'Renderujem náhľad 0%...'; el.renderBarFill.style.width = '0%';
+  el.renderOverlay.classList.remove('hidden');
+  el.btnCancelRender.classList.add('hidden');
+  el.renderStatusText.textContent = `Renderujem ${primary.name} · 0%...`;
+  el.renderBarFill.style.width = '0%';
+
   const isUnidir = sim.cfg.scannerId === 'angled-linear' && sim.cfg.scannerParams?.directionMode === 'unidirectional';
   const stepSize = isUnidir ? 4 : 2.5;
 
   function chunk() {
     if (!app.isInstantRendering) return;
-    const t0 = performance.now(); let lastRes = null;
+    const t0 = performance.now();
+    let lastRes = null;
     while (sim.cursor < targetCursor - 0.01 && !sim.isFinished && performance.now() - t0 < 24) {
       lastRes = stepSlitSimulation(sim, Math.min(stepSize, targetCursor - sim.cursor));
     }
     if (lastRes) syncLiveFromStep(lastRes, track);
     const pct = Math.round((sim.cursor / Math.max(1, targetCursor)) * 100);
-    el.renderStatusText.textContent = `Renderujem náhľad ${pct}%...`;
+    el.renderStatusText.textContent = `Renderujem ${primary.name} · ${pct}%...`;
     el.renderBarFill.style.width = `${pct}%`;
 
-    if (sim.cursor < targetCursor - 0.01 && !sim.isFinished) requestAnimationFrame(chunk);
-    else {
-      app.isInstantRendering = false; app.isFinished = sim.isFinished;
-      el.renderOverlay.classList.add('hidden'); updatePlayButton();
-      compositor.composeToDisplay(displayCtx, true); updateHud();
+    if (sim.cursor < targetCursor - 0.01 && !sim.isFinished) {
+      requestAnimationFrame(chunk);
+    } else {
+      app.isInstantRendering = false;
+      entry.isLiveSlice = false;
+      compositor.syncSlitCanvases(entry);
+      el.renderOverlay.classList.add('hidden');
+      compositor.composeToDisplay(displayCtx, true);
+      syncHudFromActiveSlit();
     }
   }
   requestAnimationFrame(chunk);
 }
 
+/* ==========================================================================
+ * 4. MULTI-GPX UI & OREZ 10M
+ * ========================================================================== */
 function renderTrackListUI() {
   const tracks = gpxStore.tracks, active = gpxStore.getActive();
   el.trackList.innerHTML = '';
@@ -242,7 +377,7 @@ function renderTrackListUI() {
       del.className = 'icon-btn danger'; del.textContent = '✕';
       del.addEventListener('click', (e) => {
         e.stopPropagation(); gpxStore.removeTrack(t.id); persistTracksToIndexedDb();
-        syncTrackUi(); renderLayerInspector(); rebuildScene({ runSliceIfEnabled: true });
+        syncTrackUi(); renderLayerInspector(); rebuildAllLayers({ runSliceIfEnabled: true });
       });
       item.appendChild(del);
     }
@@ -320,6 +455,9 @@ async function persistTracksToIndexedDb() {
   })));
 }
 
+/* ==========================================================================
+ * 5. ZÁSOBNÍK VRSTIEV & DYNAMICKÝ INSPEKTOR (NEDEŠTRUKTÍVNE PREPÍNANIE)
+ * ========================================================================== */
 function renderLayerListUI() {
   const layers = layerStack.getAll(), sel = layerStack.getSelected();
   el.layerCountBadge.textContent = String(layers.length);
@@ -337,20 +475,55 @@ function renderLayerListUI() {
       return b;
     };
 
-    const visBtn = mkBtn(lyr.visible ? '◉' : '○', 'Viditeľnosť', 'icon-btn', false, () => {
-      layerStack.update(lyr.id, { visible: !lyr.visible }, true); rebuildScene({ runSliceIfEnabled: true });
+    // Viditeľnosť: NEDEŠTRUKTÍVNA — vyrenderovaný obraz zostáva uložený vo vrstve!
+    const visBtn = mkBtn(lyr.visible ? '◉' : '○', 'Viditeľnosť vrstvy', 'icon-btn', false, () => {
+      layerStack.update(lyr.id, { visible: !lyr.visible }, true);
+      refreshDisplayPreservingSlits({ refreshLiveSliceIfUncommitted: false });
     });
-    const tag = document.createElement('span'); tag.className = 'layer-type-tag'; tag.textContent = meta.tag;
-    const name = document.createElement('span'); name.className = 'layer-name'; name.textContent = lyr.name;
-    const actions = document.createElement('div'); actions.className = 'layer-actions';
+
+    const tag = document.createElement('span');
+    tag.className = 'layer-type-tag';
+    tag.textContent = meta.tag;
+
+    const name = document.createElement('span');
+    name.className = 'layer-name';
+    // Pri vrstve Štrbina ukážeme malý indikátor, ak už má uložený obraz
+    const slitEntry = lyr.type === 'slit' ? compositor.getSlitEntry(lyr.id) : null;
+    const pctTag = (slitEntry && slitEntry.hasRendered && !slitEntry.isLiveSlice)
+      ? ` (${Math.round(slitEntry.progress * 100)}%)`
+      : '';
+    name.textContent = `${lyr.name}${pctTag}`;
+
+    const actions = document.createElement('div');
+    actions.className = 'layer-actions';
     actions.append(
-      mkBtn('↑', 'Vyššie', 'icon-btn', i === layers.length - 1, () => { layerStack.move(lyr.id, +1); rebuildScene({ runSliceIfEnabled: true }); }),
-      mkBtn('↓', 'Nižšie', 'icon-btn', i === 0, () => { layerStack.move(lyr.id, -1); rebuildScene({ runSliceIfEnabled: true }); }),
-      mkBtn('⧉', 'Duplikovať', 'icon-btn', false, () => { layerStack.duplicate(lyr.id); rebuildScene({ runSliceIfEnabled: true }); }),
-      mkBtn('✕', 'Zmazať', 'icon-btn danger', layers.length <= 1, () => { layerStack.remove(lyr.id); rebuildScene({ runSliceIfEnabled: true }); })
+      mkBtn('↑', 'Vyššie', 'icon-btn', i === layers.length - 1, () => {
+        layerStack.move(lyr.id, +1);
+        refreshDisplayPreservingSlits({ refreshLiveSliceIfUncommitted: false });
+      }),
+      mkBtn('↓', 'Nižšie', 'icon-btn', i === 0, () => {
+        layerStack.move(lyr.id, -1);
+        refreshDisplayPreservingSlits({ refreshLiveSliceIfUncommitted: false });
+      }),
+      mkBtn('⧉', 'Duplikovať', 'icon-btn', false, () => {
+        const copy = layerStack.duplicate(lyr.id);
+        if (copy && lyr.type === 'slit') compositor.cloneSlitEntry(lyr.id, copy.id);
+        refreshDisplayPreservingSlits({ refreshLiveSliceIfUncommitted: false });
+      }),
+      mkBtn('✕', 'Zmazať', 'icon-btn danger', layers.length <= 1, () => {
+        compositor.invalidateLayer(lyr.id);
+        layerStack.remove(lyr.id);
+        refreshDisplayPreservingSlits({ refreshLiveSliceIfUncommitted: false });
+      })
     );
+
     row.append(visBtn, tag, name, actions);
-    row.addEventListener('click', () => layerStack.select(lyr.id));
+    row.addEventListener('click', () => {
+      app.isPlaying = false;
+      layerStack.select(lyr.id);
+      compositor.composeToDisplay(displayCtx, true);
+      syncHudFromActiveSlit();
+    });
     el.layerList.appendChild(row);
   }
 }
@@ -388,15 +561,16 @@ function renderLayerInspector() {
   commonSec.querySelector('#inspLayerName').addEventListener('change', (e) => {
     layerStack.update(layer.id, { name: e.target.value.trim() || meta.defaultName }, true);
   });
+  // Krytie aj Blend Mode sú 100 % nedeštruktívne — len okamžite prekomponujú uložené vrstvy!
   commonSec.querySelector('#inspOpacity').addEventListener('input', (e) => {
     const v = Number(e.target.value);
     commonSec.querySelector('#inspOpacityVal').textContent = `${v}%`;
     layerStack.update(layer.id, { opacity: v });
-    if (layer.type === 'vector' || layer.type === 'footer' || layer.id === compositor.primarySlitLayerId) compositor.composeToDisplay(displayCtx, true);
-    else debouncedRebuildSlice();
+    compositor.composeToDisplay(displayCtx, true);
   });
   commonSec.querySelector('#inspBlend').addEventListener('change', (e) => {
-    layerStack.update(layer.id, { blendMode: e.target.value }); debouncedRebuildSlice();
+    layerStack.update(layer.id, { blendMode: e.target.value });
+    compositor.composeToDisplay(displayCtx, true);
   });
 
   if (layer.type === 'slit') renderSlitInspector(layer);
@@ -411,6 +585,7 @@ function renderSlitInspector(layer) {
   const p = layer.params;
   if (!p.scannerParams) p.scannerParams = {};
   if (!p.brushParams) p.brushParams = {};
+  const rebuildThis = () => rebuildSlitLayer(layer.id, { runSliceIfEnabled: true });
 
   const sec1 = document.createElement('div');
   sec1.className = 'section';
@@ -439,26 +614,42 @@ function renderSlitInspector(layer) {
   const renderBrushExtra = () => {
     const brush = registry.getBrush(p.brushId);
     buildSchemaControls(sec1.querySelector('#slitBrushExtraParams'), brush?.params || [], p.brushParams, {
-      onInput: () => debouncedRebuildSlice(), onChange: () => rebuildScene({ runSliceIfEnabled: true })
+      onInput: () => debouncedRebuildActiveSlit(),
+      onChange: () => rebuildThis()
     });
   };
   renderBrushExtra();
 
-  sec1.querySelector('#slitTrackSel').addEventListener('change', (e) => { p.trackId = e.target.value || null; rebuildScene({ runSliceIfEnabled: true }); });
-  sec1.querySelector('#slitDrawRoute').addEventListener('change', (e) => { p.drawRoute = e.target.checked; rebuildScene({ runSliceIfEnabled: true }); });
-  sec1.querySelector('#slitAffectUnderlay').addEventListener('change', (e) => { p.affectUnderlay = e.target.checked; rebuildScene({ runSliceIfEnabled: true }); });
+  sec1.querySelector('#slitTrackSel').addEventListener('change', (e) => { p.trackId = e.target.value || null; rebuildThis(); });
+  sec1.querySelector('#slitDrawRoute').addEventListener('change', (e) => {
+    p.drawRoute = e.target.checked;
+    const entry = compositor.getSlitEntry(layer.id);
+    if (entry && entry.hasRendered && !entry.isLiveSlice) {
+      compositor.composeToDisplay(displayCtx, true);
+    } else {
+      rebuildThis();
+    }
+  });
+  sec1.querySelector('#slitAffectUnderlay').addEventListener('change', (e) => {
+    p.affectUnderlay = e.target.checked;
+    const entry = compositor.getSlitEntry(layer.id);
+    if (entry && entry.hasRendered && !entry.isLiveSlice && (!p.affectUnderlay || entry.hasUnderlayCapture)) {
+      compositor.composeToDisplay(displayCtx, true);
+    } else {
+      rebuildThis();
+    }
+  });
   sec1.querySelector('#slitBrushGrid').addEventListener('click', (e) => {
-    const btn = e.target.closest('.media-card');
-    if (!btn) return;
+    const btn = e.target.closest('.media-card'); if (!btn) return;
     p.brushId = btn.dataset.brush;
     sec1.querySelectorAll('.media-card').forEach(b => b.classList.toggle('active', b === btn));
     p.brushParams = { ...registry.getDefaults('brushes', p.brushId), ...p.brushParams };
-    renderBrushExtra(); rebuildScene({ runSliceIfEnabled: true });
+    renderBrushExtra(); rebuildThis();
   });
-  sec1.querySelector('#slitRet').addEventListener('input', (e) => { p.retention = +e.target.value; sec1.querySelector('#slitRetVal').textContent = `${p.retention}%`; debouncedRebuildSlice(); });
-  sec1.querySelector('#slitPick').addEventListener('input', (e) => { p.pickup = +e.target.value; sec1.querySelector('#slitPickVal').textContent = `${p.pickup}%`; debouncedRebuildSlice(); });
-  sec1.querySelector('#slitTex').addEventListener('input', (e) => { p.texture = +e.target.value; sec1.querySelector('#slitTexVal').textContent = `${p.texture}%`; debouncedRebuildSlice(); });
-  sec1.querySelector('#slitWetOnWet').addEventListener('change', (e) => { p.wetOnWet = e.target.checked; debouncedRebuildSlice(); });
+  sec1.querySelector('#slitRet').addEventListener('input', (e) => { p.retention = +e.target.value; sec1.querySelector('#slitRetVal').textContent = `${p.retention}%`; debouncedRebuildActiveSlit(); });
+  sec1.querySelector('#slitPick').addEventListener('input', (e) => { p.pickup = +e.target.value; sec1.querySelector('#slitPickVal').textContent = `${p.pickup}%`; debouncedRebuildActiveSlit(); });
+  sec1.querySelector('#slitTex').addEventListener('input', (e) => { p.texture = +e.target.value; sec1.querySelector('#slitTexVal').textContent = `${p.texture}%`; debouncedRebuildActiveSlit(); });
+  sec1.querySelector('#slitWetOnWet').addEventListener('change', (e) => { p.wetOnWet = e.target.checked; debouncedRebuildActiveSlit(); });
 
   const sec2 = document.createElement('div');
   sec2.className = 'section';
@@ -501,8 +692,12 @@ function renderSlitInspector(layer) {
     const sc = registry.getScanner(p.scannerId);
     sec2.querySelector('#slitAngleQuickWrap').classList.toggle('hidden', p.scannerId !== 'angled-linear');
     buildSchemaControls(sec2.querySelector('#slitScannerParams'), sc?.params || [], p.scannerParams, {
-      onInput: (key) => { if (key === 'edgeSoftness' && compositor.primarySim) updateBladeEdgeMask(compositor.primarySim); debouncedRebuildSlice(); },
-      onChange: () => rebuildScene({ runSliceIfEnabled: true })
+      onInput: (key) => {
+        const entry = compositor.getSlitEntry(layer.id);
+        if (key === 'edgeSoftness' && entry?.sim) updateBladeEdgeMask(entry.sim);
+        debouncedRebuildActiveSlit();
+      },
+      onChange: () => rebuildThis()
     });
   };
   renderScannerExtra();
@@ -510,18 +705,18 @@ function renderSlitInspector(layer) {
   sec2.querySelector('#slitScannerSel').addEventListener('change', (e) => {
     p.scannerId = e.target.value;
     p.scannerParams = { ...registry.getDefaults('scanners', p.scannerId), ...p.scannerParams };
-    renderScannerExtra(); rebuildScene({ runSliceIfEnabled: true });
+    renderScannerExtra(); rebuildThis();
   });
   sec2.querySelector('#slitAngleQuickWrap').addEventListener('click', (e) => {
     const btn = e.target.closest('.ang-q'); if (!btn) return;
-    p.scannerParams.angleDeg = Number(btn.dataset.ang); renderScannerExtra(); rebuildScene({ runSliceIfEnabled: true });
+    p.scannerParams.angleDeg = Number(btn.dataset.ang); renderScannerExtra(); rebuildThis();
   });
   sec2.querySelector('#slitSpeedDriver').addEventListener('change', (e) => { p.speedDriver = e.target.value; });
   sec2.querySelector('#slitSpeed').addEventListener('input', (e) => { p.scanSpeed = +e.target.value; sec2.querySelector('#slitSpeedVal').textContent = `${p.scanSpeed}%`; });
-  sec2.querySelector('#slitModMetric').addEventListener('change', (e) => { p.modMetric = e.target.value; debouncedRebuildSlice(); });
-  sec2.querySelector('#slitModDepth').addEventListener('input', (e) => { p.modDepth = +e.target.value; sec2.querySelector('#slitModDepthVal').textContent = `${p.modDepth}%`; debouncedRebuildSlice(); });
-  sec2.querySelector('#slitWidthMetric').addEventListener('change', (e) => { p.widthMetric = e.target.value; debouncedRebuildSlice(); });
-  sec2.querySelector('#slitWidthDepth').addEventListener('input', (e) => { p.widthDepth = +e.target.value; sec2.querySelector('#slitWidthDepthVal').textContent = `${p.widthDepth}%`; debouncedRebuildSlice(); });
+  sec2.querySelector('#slitModMetric').addEventListener('change', (e) => { p.modMetric = e.target.value; debouncedRebuildActiveSlit(); });
+  sec2.querySelector('#slitModDepth').addEventListener('input', (e) => { p.modDepth = +e.target.value; sec2.querySelector('#slitModDepthVal').textContent = `${p.modDepth}%`; debouncedRebuildActiveSlit(); });
+  sec2.querySelector('#slitWidthMetric').addEventListener('change', (e) => { p.widthMetric = e.target.value; debouncedRebuildActiveSlit(); });
+  sec2.querySelector('#slitWidthDepth').addEventListener('input', (e) => { p.widthDepth = +e.target.value; sec2.querySelector('#slitWidthDepthVal').textContent = `${p.widthDepth}%`; debouncedRebuildActiveSlit(); });
 
   const sec3 = document.createElement('div');
   sec3.className = 'section';
@@ -561,29 +756,36 @@ function renderSlitInspector(layer) {
     if (p.palette !== 'custom') {
       const pal = DEFAULT_PALETTES[p.palette];
       p.customColors = { bg: rgbToHex(pal.bg), c0: rgbToHex(pal.stops[0]), c1: rgbToHex(pal.stops[1]), c2: rgbToHex(pal.stops[2]), c3: rgbToHex(pal.stops[3]) };
-      const paper = layerStack.getPaperLayer(); if (paper) paper.params.color = p.customColors.bg;
+      const paper = layerStack.getPaperLayer();
+      if (paper) { paper.params.color = p.customColors.bg; compositor.invalidateLayer(paper.id); }
     }
-    renderLayerInspector(); rebuildScene({ runSliceIfEnabled: true });
+    renderLayerInspector(); rebuildThis();
   });
   ['scBg', 'scC0', 'scC1', 'scC2', 'scC3'].forEach(cid => {
     sec3.querySelector(`#${cid}`).addEventListener('input', () => {
       p.customColors = { bg: sec3.querySelector('#scBg').value, c0: sec3.querySelector('#scC0').value, c1: sec3.querySelector('#scC1').value, c2: sec3.querySelector('#scC2').value, c3: sec3.querySelector('#scC3').value };
       p.palette = 'custom';
-      const paper = layerStack.getPaperLayer(); if (paper && cid === 'scBg') paper.params.color = p.customColors.bg;
+      const paper = layerStack.getPaperLayer();
+      if (paper && cid === 'scBg') {
+        paper.params.color = p.customColors.bg;
+        compositor.invalidateLayer(paper.id);
+        refreshDisplayPreservingSlits({ refreshLiveSliceIfUncommitted: false });
+        return;
+      }
       sec3.querySelectorAll('.palette-btn').forEach(b => b.classList.toggle('active', b.dataset.pal === 'custom'));
       const spans = sec3.querySelectorAll('#slitCustomSwatch span');
       [p.customColors.bg, p.customColors.c0, p.customColors.c1, p.customColors.c2].forEach((col, i) => { if (spans[i]) spans[i].style.background = col; });
-      debouncedRebuildSlice();
+      debouncedRebuildActiveSlit();
     });
   });
   sec3.querySelector('#slitColorsGrid').addEventListener('click', (e) => {
     const btn = e.target.closest('.color-toggle'); if (!btn) return;
     const idx = Number(btn.dataset.stop);
     if (p.enabledStops[idx] && p.enabledStops.filter(Boolean).length <= 1) { showToast('Aspoň jedna farba musí zostať zapnutá.'); return; }
-    p.enabledStops[idx] = !p.enabledStops[idx]; renderLayerInspector(); rebuildScene({ runSliceIfEnabled: true });
+    p.enabledStops[idx] = !p.enabledStops[idx]; renderLayerInspector(); rebuildThis();
   });
-  sec3.querySelector('#slitColorMetric').addEventListener('change', (e) => { p.colorMetric = e.target.value; rebuildScene({ runSliceIfEnabled: true }); });
-  sec3.querySelector('#slitStroke').addEventListener('input', (e) => { p.strokeWidth = +e.target.value; sec3.querySelector('#slitStrokeVal').textContent = `${p.strokeWidth} px`; debouncedRebuildSlice(); });
+  sec3.querySelector('#slitColorMetric').addEventListener('change', (e) => { p.colorMetric = e.target.value; rebuildThis(); });
+  sec3.querySelector('#slitStroke').addEventListener('input', (e) => { p.strokeWidth = +e.target.value; sec3.querySelector('#slitStrokeVal').textContent = `${p.strokeWidth} px`; debouncedRebuildActiveSlit(); });
 }
 
 function renderTerrainInspector(layer) {
@@ -598,10 +800,18 @@ function renderTerrainInspector(layer) {
     <div id="demSchemaWrap" class="control-divider"></div>
   `;
   el.layerInspector.appendChild(sec);
-  sec.querySelector('#demTrackSel').addEventListener('change', (e) => { layer.params.trackId = e.target.value || null; rebuildScene({ runSliceIfEnabled: true }); });
-  sec.querySelector('#btnRefreshDem').addEventListener('click', () => rebuildScene({ runSliceIfEnabled: true }).then(renderLayerInspector));
+  sec.querySelector('#demTrackSel').addEventListener('change', (e) => {
+    layer.params.trackId = e.target.value || null;
+    compositor.invalidateLayer(layer.id);
+    refreshDisplayPreservingSlits({ refreshLiveSliceIfUncommitted: true });
+  });
+  sec.querySelector('#btnRefreshDem').addEventListener('click', () => {
+    compositor.invalidateLayer(layer.id);
+    refreshDisplayPreservingSlits({ refreshLiveSliceIfUncommitted: true }).then(renderLayerInspector);
+  });
   buildSchemaControls(sec.querySelector('#demSchemaWrap'), terrainLayerPlugin.params, layer.params, {
-    onInput: () => debouncedRebuildSlice(), onChange: () => rebuildScene({ runSliceIfEnabled: true })
+    onInput: () => { compositor.invalidateLayer(layer.id); debouncedRefreshStatic(); },
+    onChange: () => { compositor.invalidateLayer(layer.id); refreshDisplayPreservingSlits({ refreshLiveSliceIfUncommitted: true }); }
   });
 }
 
@@ -620,7 +830,14 @@ function renderImageInspector(layer) {
   const handleFile = (file) => {
     if (!file || !file.type.startsWith('image/')) return;
     const reader = new FileReader();
-    reader.onload = () => { p.dataUrl = reader.result; p.name = file.name; layerStack.update(layer.id, { name: file.name }, true); renderLayerInspector(); rebuildScene({ runSliceIfEnabled: true }); showToast(`Nahraný podklad: ${file.name}`); };
+    reader.onload = () => {
+      p.dataUrl = reader.result; p.name = file.name;
+      compositor.invalidateLayer(layer.id);
+      layerStack.update(layer.id, { name: file.name }, true);
+      renderLayerInspector();
+      refreshDisplayPreservingSlits({ refreshLiveSliceIfUncommitted: true });
+      showToast(`Nahraný podklad: ${file.name}`);
+    };
     reader.readAsDataURL(file);
   };
   drop.addEventListener('click', () => { fileInput.value = ''; fileInput.click(); });
@@ -628,8 +845,17 @@ function renderImageInspector(layer) {
   drop.addEventListener('dragover', (e) => { e.preventDefault(); drop.classList.add('dragover'); });
   drop.addEventListener('dragleave', () => drop.classList.remove('dragover'));
   drop.addEventListener('drop', (e) => { e.preventDefault(); drop.classList.remove('dragover'); handleFile(e.dataTransfer.files[0]); });
-  sec.querySelector('#btnClearImg').addEventListener('click', () => { p.dataUrl = null; p.name = ''; renderLayerInspector(); rebuildScene({ runSliceIfEnabled: true }); });
-  sec.querySelector('#imgFitSel').addEventListener('change', (e) => { p.fit = e.target.value; rebuildScene({ runSliceIfEnabled: true }); });
+  sec.querySelector('#btnClearImg').addEventListener('click', () => {
+    p.dataUrl = null; p.name = '';
+    compositor.invalidateLayer(layer.id);
+    renderLayerInspector();
+    refreshDisplayPreservingSlits({ refreshLiveSliceIfUncommitted: true });
+  });
+  sec.querySelector('#imgFitSel').addEventListener('change', (e) => {
+    p.fit = e.target.value;
+    compositor.invalidateLayer(layer.id);
+    refreshDisplayPreservingSlits({ refreshLiveSliceIfUncommitted: true });
+  });
 }
 
 function renderPaperInspector(layer) {
@@ -640,8 +866,17 @@ function renderPaperInspector(layer) {
     <div class="control-group"><div class="control-row"><label class="control-label">Zrno papiera (1:1 v B1)</label><span class="control-val" id="paperGrainVal">${p.paperGrain ?? 55}%</span></div><input type="range" id="paperGrainInp" min="0" max="100" value="${p.paperGrain ?? 55}" /></div>
   `;
   el.layerInspector.appendChild(sec);
-  sec.querySelector('#paperColorInp').addEventListener('input', (e) => { p.color = e.target.value; debouncedRebuildSlice(); });
-  sec.querySelector('#paperGrainInp').addEventListener('input', (e) => { p.paperGrain = +e.target.value; sec.querySelector('#paperGrainVal').textContent = `${p.paperGrain}%`; debouncedRebuildSlice(); });
+  sec.querySelector('#paperColorInp').addEventListener('input', (e) => {
+    p.color = e.target.value;
+    compositor.invalidateLayer(layer.id);
+    refreshDisplayPreservingSlits({ refreshLiveSliceIfUncommitted: false });
+  });
+  sec.querySelector('#paperGrainInp').addEventListener('input', (e) => {
+    p.paperGrain = +e.target.value;
+    sec.querySelector('#paperGrainVal').textContent = `${p.paperGrain}%`;
+    compositor.invalidateLayer(layer.id);
+    refreshDisplayPreservingSlits({ refreshLiveSliceIfUncommitted: false });
+  });
 }
 
 function renderVectorInspector(layer) {
@@ -676,6 +911,9 @@ function renderFooterInspector(layer) {
   sec.querySelector('#footStats').addEventListener('change', (e) => { p.showStats = e.target.checked; compositor.composeToDisplay(displayCtx, true); });
 }
 
+/* ==========================================================================
+ * 6. EXPORT B1 & JSON v4/v3
+ * ========================================================================== */
 function updateExportInfoUI() {
   const d = getExportDimensions(app.aspect, app.exportPreset);
   const extra = d.dpi > 150 ? ` · fyzika @ ${d.simDpi} DPI + natívne ostré vektory & písmo` : '';
@@ -689,7 +927,7 @@ async function runExportPng() {
   el.renderStatusText.textContent = 'Pripravujem B1 export (Web Worker)...'; el.renderBarFill.style.width = '3%';
   updateHud();
   try {
-    const dim = await compositor.exportHighRes(app.aspect, app.exportPreset, app.live.progress, {
+    const dim = await compositor.exportHighRes(app.aspect, app.exportPreset, {
       onProgress: (pct, text) => { el.renderBarFill.style.width = `${clamp(pct, 0, 100)}%`; el.renderStatusText.textContent = text || `Renderujem B1 · ${pct}%`; },
       isCancelled: () => app.cancelExportFlag
     });
@@ -758,13 +996,16 @@ function handleJsonLoad(file) {
       el.liveSliceLabel.classList.toggle('on', app.liveSlice);
       await persistTracksToIndexedDb();
       syncTrackUi(); syncTransformUi(); renderLayerListUI(); renderLayerInspector(); updateExportInfoUI();
-      await rebuildScene({ runSliceIfEnabled: true });
+      await rebuildAllLayers({ runSliceIfEnabled: true });
       showToast(`Projekt obnovený (v${data.version || 3}).`);
     } catch (err) { showToast(`Chyba JSON: ${err.message}`); }
   };
   reader.readAsText(file);
 }
 
+/* ==========================================================================
+ * 7. NAHRÁVANIE GPX & ANIMAČNÁ SLUČKA
+ * ========================================================================== */
 async function handleGpxFiles(fileList) {
   const files = Array.from(fileList || []);
   let added = 0;
@@ -774,7 +1015,7 @@ async function handleGpxFiles(fileList) {
   }
   if (added > 0) {
     await persistTracksToIndexedDb();
-    syncTrackUi(); renderLayerInspector(); await rebuildScene({ runSliceIfEnabled: true });
+    syncTrackUi(); renderLayerInspector(); await rebuildAllLayers({ runSliceIfEnabled: true });
     showToast(added === 1 ? `Nahraná GPX trasa: ${gpxStore.getActive().name}` : `Nahraných ${added} GPX trás.`);
   }
 }
@@ -807,37 +1048,54 @@ function animate(now) {
   const dt = Math.min(0.06, Math.max(0.004, (now - lastFrameTime) / 1000));
   lastFrameTime = now;
 
-  if (app.isPlaying && !app.isFinished && !app.isInstantRendering && !app.isExporting && compositor.primarySim) {
-    const sim = compositor.primarySim, primary = layerStack.getPrimarySlitLayer();
-    const track = gpxStore.getById(primary?.params?.trackId), cfg = sim.cfg;
-    const baseSpeed = 0.25 + ((cfg.scanSpeed ?? 45) / 100) * 3.8;
-    const isUnidir = cfg.scannerId === 'angled-linear' && cfg.scannerParams?.directionMode === 'unidirectional';
-    let driverFactor = 1.0, deltaCursor = 0;
+  if (app.isPlaying && !app.isInstantRendering && !app.isExporting) {
+    const { layer, entry } = getActiveSlitPair();
+    if (layer && entry && entry.sim && !entry.sim.isFinished) {
+      const sim = entry.sim;
+      const track = gpxStore.getById(layer.params?.trackId);
+      const cfg = sim.cfg;
+      const baseSpeed = 0.25 + ((cfg.scanSpeed ?? 45) / 100) * 3.8;
+      const isUnidir = cfg.scannerId === 'angled-linear' && cfg.scannerParams?.directionMode === 'unidirectional';
+      let driverFactor = 1.0, deltaCursor = 0;
 
-    if (isUnidir) {
-      const y = clamp(Math.floor(sim.cursor), 0, sim.H - 1);
-      if (cfg.speedDriver === 'geometry') driverFactor = lerp(1.85, 0.35, sim.rowDensity[y] || 0);
-      else if (cfg.speedDriver === 'gpx-speed') driverFactor = lerp(0.45, 1.85, sim.rowSpeed[y] || 0.5);
-      deltaCursor = baseSpeed * driverFactor * 85 * dt;
-    } else {
-      const pt = sim.points[clamp(Math.floor(sim.cursor), 0, Math.max(0, sim.points.length - 1))];
-      if (pt) {
-        if (cfg.speedDriver === 'geometry') driverFactor = lerp(1.55, 0.42, pt.nCurv || 0);
-        else if (cfg.speedDriver === 'gpx-speed') driverFactor = lerp(0.45, 1.85, pt.nSpeed ?? 0.5);
+      if (isUnidir) {
+        const y = clamp(Math.floor(sim.cursor), 0, sim.H - 1);
+        if (cfg.speedDriver === 'geometry') driverFactor = lerp(1.85, 0.35, sim.rowDensity[y] || 0);
+        else if (cfg.speedDriver === 'gpx-speed') driverFactor = lerp(0.45, 1.85, sim.rowSpeed[y] || 0.5);
+        deltaCursor = baseSpeed * driverFactor * 85 * dt;
+      } else {
+        const pt = sim.points[clamp(Math.floor(sim.cursor), 0, Math.max(0, sim.points.length - 1))];
+        if (pt) {
+          if (cfg.speedDriver === 'geometry') driverFactor = lerp(1.55, 0.42, pt.nCurv || 0);
+          else if (cfg.speedDriver === 'gpx-speed') driverFactor = lerp(0.45, 1.85, pt.nSpeed ?? 0.5);
+        }
+        deltaCursor = baseSpeed * driverFactor * 42 * dt;
       }
-      deltaCursor = baseSpeed * driverFactor * 42 * dt;
+
+      entry.isLiveSlice = false;
+      const res = stepSlitSimulation(sim, deltaCursor);
+      compositor.syncSlitCanvases(entry);
+      if (res) {
+        syncLiveFromStep(res, track);
+        if (res.isFinished) {
+          app.isPlaying = false;
+          updatePlayButton();
+          renderLayerListUI();
+        }
+      }
+      compositor.composeToDisplay(displayCtx, true);
+      updateHud();
+    } else {
+      app.isPlaying = false;
+      updatePlayButton();
     }
-    const res = stepSlitSimulation(sim, deltaCursor);
-    if (res) {
-      syncLiveFromStep(res, track);
-      if (res.isFinished) { app.isFinished = true; app.isPlaying = false; updatePlayButton(); }
-    }
-    compositor.composeToDisplay(displayCtx, true);
-    updateHud();
   }
   requestAnimationFrame(animate);
 }
 
+/* ==========================================================================
+ * 8. UDALOSTI UI & ŠTART
+ * ========================================================================== */
 function bindEvents() {
   el.sidebarTabs.addEventListener('click', (e) => {
     const btn = e.target.closest('.sidebar-tab'); if (!btn) return;
@@ -849,9 +1107,14 @@ function bindEvents() {
   bus.on(EVENTS.LAYERS_CHANGED, () => { renderLayerListUI(); renderLayerInspector(); });
   bus.on(EVENTS.LAYER_SELECTED, () => { renderLayerListUI(); renderLayerInspector(); });
 
-  el.btnAddLayer.addEventListener('click', () => {
-    layerStack.add(el.addLayerTypeSelect.value, { params: { trackId: gpxStore.getActive()?.id || null } });
-    rebuildScene({ runSliceIfEnabled: true });
+  el.btnAddLayer.addEventListener('click', async () => {
+    const type = el.addLayerTypeSelect.value;
+    const added = layerStack.add(type, { params: { trackId: gpxStore.getActive()?.id || null } });
+    if (type === 'slit') {
+      await rebuildSlitLayer(added.id, { runSliceIfEnabled: true });
+    } else {
+      await refreshDisplayPreservingSlits({ refreshLiveSliceIfUncommitted: false });
+    }
   });
 
   el.gpxDropzone.addEventListener('click', () => { el.gpxFileInput.value = ''; el.gpxFileInput.click(); });
@@ -864,7 +1127,7 @@ function bindEvents() {
     try {
       const ft = await fetchDefaultPresetGpx();
       gpxStore.addTrack(ft, true); await persistTracksToIndexedDb();
-      syncTrackUi(); renderLayerInspector(); rebuildScene({ runSliceIfEnabled: true });
+      syncTrackUi(); renderLayerInspector(); rebuildAllLayers({ runSliceIfEnabled: true });
       showToast(`Načítaná trasa: ${ft.name}`);
     } catch (err) { showToast(err.message); }
   });
@@ -873,12 +1136,12 @@ function bindEvents() {
   const applyCrop = (startM, endM, commit) => {
     const trk = gpxStore.getActive(); if (!trk) return;
     gpxStore.updateCrop(trk.id, startM, endM, commit); syncTrackUi();
-    if (commit) { persistTracksToIndexedDb(); rebuildScene({ runSliceIfEnabled: true }); }
+    if (commit) { persistTracksToIndexedDb(); rebuildAllLayers({ runSliceIfEnabled: true }); }
   };
   el.cropStartSlider.addEventListener('input', (e) => { const t = gpxStore.getActive(); if (t) applyCrop(+e.target.value, Math.max(+e.target.value + 10, t.cropEndM), false); });
-  el.cropStartSlider.addEventListener('change', () => { persistTracksToIndexedDb(); rebuildScene({ runSliceIfEnabled: true }); });
+  el.cropStartSlider.addEventListener('change', () => { persistTracksToIndexedDb(); rebuildAllLayers({ runSliceIfEnabled: true }); });
   el.cropEndSlider.addEventListener('input', (e) => { const t = gpxStore.getActive(); if (t) applyCrop(Math.min(t.cropStartM, +e.target.value - 10), +e.target.value, false); });
-  el.cropEndSlider.addEventListener('change', () => { persistTracksToIndexedDb(); rebuildScene({ runSliceIfEnabled: true }); });
+  el.cropEndSlider.addEventListener('change', () => { persistTracksToIndexedDb(); rebuildAllLayers({ runSliceIfEnabled: true }); });
   el.cropStartInput.addEventListener('change', (e) => { const t = gpxStore.getActive(); if (t) applyCrop(Math.round(parseFloat(e.target.value || '0') * 1000), t.cropEndM, true); });
   el.cropEndInput.addEventListener('change', (e) => { const t = gpxStore.getActive(); if (t) applyCrop(t.cropStartM, Math.round(parseFloat(e.target.value || '0') * 1000), true); });
   el.btnStartMinus.addEventListener('click', () => { const t = gpxStore.getActive(); if (t) applyCrop(t.cropStartM - 10, t.cropEndM, true); });
@@ -904,17 +1167,17 @@ function bindEvents() {
     if (dragCrop === 'start') applyCrop(m, Math.max(m + 10, t.cropEndM), false);
     else applyCrop(Math.min(t.cropStartM, m - 10), m, false);
   });
-  const endCropDrag = () => { if (!dragCrop) return; dragCrop = null; persistTracksToIndexedDb(); rebuildScene({ runSliceIfEnabled: true }); };
+  const endCropDrag = () => { if (!dragCrop) return; dragCrop = null; persistTracksToIndexedDb(); rebuildAllLayers({ runSliceIfEnabled: true }); };
   el.cropProfileWrap.addEventListener('pointerup', endCropDrag);
   el.cropProfileWrap.addEventListener('pointercancel', endCropDrag);
 
-  el.autoZoomCrop.addEventListener('change', (e) => { gpxStore.updateTransform({ autoZoomCrop: e.target.checked }); rebuildScene({ runSliceIfEnabled: true }); });
-  el.curveSmoothSlider.addEventListener('input', (e) => { const t = gpxStore.getActive(); if (!t) return; gpxStore.updateCurveSmooth(t.id, +e.target.value, false); el.curveSmoothVal.textContent = `${t.curveSmooth}%`; debouncedRebuildSlice(); });
-  el.curveSmoothSlider.addEventListener('change', () => { persistTracksToIndexedDb(); rebuildScene({ runSliceIfEnabled: true }); });
+  el.autoZoomCrop.addEventListener('change', (e) => { gpxStore.updateTransform({ autoZoomCrop: e.target.checked }); rebuildAllLayers({ runSliceIfEnabled: true }); });
+  el.curveSmoothSlider.addEventListener('input', (e) => { const t = gpxStore.getActive(); if (!t) return; gpxStore.updateCurveSmooth(t.id, +e.target.value, false); el.curveSmoothVal.textContent = `${t.curveSmooth}%`; debouncedRebuildAll(); });
+  el.curveSmoothSlider.addEventListener('change', () => { persistTracksToIndexedDb(); rebuildAllLayers({ runSliceIfEnabled: true }); });
 
   const applyRot = (deg, commit) => {
     gpxStore.updateTransform({ rotationDeg: ((Math.round(deg) % 360) + 360) % 360 }, commit); syncTransformUi();
-    if (commit) rebuildScene({ runSliceIfEnabled: true }); else debouncedRebuildSlice();
+    if (commit) rebuildAllLayers({ runSliceIfEnabled: true }); else debouncedRebuildAll();
   };
   el.rotSlider.addEventListener('input', (e) => applyRot(+e.target.value, false));
   el.rotSlider.addEventListener('change', (e) => applyRot(+e.target.value, true));
@@ -923,36 +1186,62 @@ function bindEvents() {
 
   const applyTf = (patch, commit) => {
     gpxStore.updateTransform(patch, commit); syncTransformUi();
-    if (commit) rebuildScene({ runSliceIfEnabled: true }); else debouncedRebuildSlice();
+    if (commit) rebuildAllLayers({ runSliceIfEnabled: true }); else debouncedRebuildAll();
   };
   el.trackZoomSlider.addEventListener('input', (e) => applyTf({ trackZoom: clamp(Math.round(+e.target.value), 25, 400) }, false));
   el.trackZoomSlider.addEventListener('change', (e) => applyTf({ trackZoom: clamp(Math.round(+e.target.value), 25, 400) }, true));
   el.trackZoomInput.addEventListener('change', (e) => applyTf({ trackZoom: clamp(Math.round(parseFloat(e.target.value || '100')), 25, 400) }, true));
   el.trackZoomPresets.addEventListener('click', (e) => { const b = e.target.closest('.tz-preset'); if (b) applyTf({ trackZoom: Number(b.dataset.zoom) }, true); });
   el.trackOffsetXSlider.addEventListener('input', (e) => applyTf({ trackOffsetX: clamp(Math.round(+e.target.value), -80, 80) }, false));
-  el.trackOffsetXSlider.addEventListener('change', () => rebuildScene({ runSliceIfEnabled: true }));
+  el.trackOffsetXSlider.addEventListener('change', () => rebuildAllLayers({ runSliceIfEnabled: true }));
   el.trackOffsetYSlider.addEventListener('input', (e) => applyTf({ trackOffsetY: clamp(Math.round(+e.target.value), -80, 80) }, false));
-  el.trackOffsetYSlider.addEventListener('change', () => rebuildScene({ runSliceIfEnabled: true }));
+  el.trackOffsetYSlider.addEventListener('change', () => rebuildAllLayers({ runSliceIfEnabled: true }));
   el.btnResetTrackTransform.addEventListener('click', () => applyTf({ trackZoom: 100, trackOffsetX: 0, trackOffsetY: 0 }, true));
 
-  el.aspectSelect.addEventListener('change', (e) => { app.aspect = e.target.value; updateExportInfoUI(); rebuildScene({ runSliceIfEnabled: true }); });
+  el.aspectSelect.addEventListener('change', (e) => { app.aspect = e.target.value; updateExportInfoUI(); rebuildAllLayers({ runSliceIfEnabled: true }); });
   el.exportPresetSelect.addEventListener('change', (e) => { app.exportPreset = e.target.value; updateExportInfoUI(); });
   el.showReticle.addEventListener('change', (e) => { compositor.showReticle = e.target.checked; compositor.composeToDisplay(displayCtx, true); });
 
   el.btnToggleSidebar.addEventListener('click', () => el.sidebar.classList.toggle('collapsed'));
+
+  // Play / Pauza — pokračuje presne v aktívnej vrstve Štrbina; ak bola dokončená alebo je liveSlice, začne od 0
   el.btnPlayPause.addEventListener('click', async () => {
     if (app.isExporting || app.isInstantRendering) return;
-    if (app.isFinished || !compositor.primarySim) { await rebuildScene({ runSliceIfEnabled: false }); app.isPlaying = true; }
-    else app.isPlaying = !app.isPlaying;
-    updatePlayButton(); updateHud();
+    const { layer, entry } = getActiveSlitPair();
+    if (!layer) { showToast('Pridaj najprv vrstvu Štrbina.'); return; }
+    if (!layer.visible) layerStack.update(layer.id, { visible: true }, true);
+
+    if (!entry || entry.sim.isFinished || entry.isLiveSlice) {
+      await rebuildSlitLayer(layer.id, { runSliceIfEnabled: false });
+      app.isPlaying = true;
+    } else {
+      app.isPlaying = !app.isPlaying;
+    }
+    if (!app.isPlaying) renderLayerListUI();
+    updatePlayButton();
+    updateHud();
   });
+
   el.btnInstant.addEventListener('click', () => runInstantRender(1.0));
-  el.btnReset.addEventListener('click', async () => { app.isPlaying = false; updatePlayButton(); await rebuildScene({ runSliceIfEnabled: false }); });
-  el.liveSliceToggle.addEventListener('change', (e) => {
-    app.liveSlice = e.target.checked; el.liveSliceLabel.classList.toggle('on', app.liveSlice);
-    savePrefs({ liveSlice: app.liveSlice });
-    if (app.liveSlice && !app.isPlaying) rebuildScene({ runSliceIfEnabled: true });
+
+  // Reštart — vymaže a pripraví IBA aktívnu vrstvu Štrbina (ostatné vrstvy zostávajú zachované!)
+  el.btnReset.addEventListener('click', async () => {
+    app.isPlaying = false;
+    const { layer } = getActiveSlitPair();
+    if (layer) await rebuildSlitLayer(layer.id, { runSliceIfEnabled: false });
+    renderLayerListUI();
   });
+
+  el.liveSliceToggle.addEventListener('change', (e) => {
+    app.liveSlice = e.target.checked;
+    el.liveSliceLabel.classList.toggle('on', app.liveSlice);
+    savePrefs({ liveSlice: app.liveSlice });
+    if (app.liveSlice && !app.isPlaying) {
+      const { layer, entry } = getActiveSlitPair();
+      if (layer && (!entry || !entry.hasRendered)) rebuildSlitLayer(layer.id, { runSliceIfEnabled: true });
+    }
+  });
+
   el.scrubberSlider.addEventListener('change', (e) => runInstantRender(clamp(+e.target.value / 1000, 0, 1)));
 
   el.btnSaveJson.addEventListener('click', saveProjectJsonV4);
@@ -993,12 +1282,14 @@ async function init() {
   bindEvents();
   const prefs = await loadPrefs();
   if (prefs && typeof prefs.liveSlice === 'boolean') {
-    app.liveSlice = prefs.liveSlice; el.liveSliceToggle.checked = app.liveSlice; el.liveSliceLabel.classList.toggle('on', app.liveSlice);
+    app.liveSlice = prefs.liveSlice;
+    el.liveSliceToggle.checked = app.liveSlice;
+    el.liveSliceLabel.classList.toggle('on', app.liveSlice);
   }
   await bootstrapTracks();
   layerStack.initDefaultStack(gpxStore.getActive()?.id || null);
   syncTrackUi(); syncTransformUi(); renderLayerListUI(); renderLayerInspector(); updateExportInfoUI(); applyCanvasTransform();
-  await rebuildScene({ runSliceIfEnabled: true });
+  await rebuildAllLayers({ runSliceIfEnabled: true });
   requestAnimationFrame(animate);
 }
 
