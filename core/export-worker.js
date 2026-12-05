@@ -11,12 +11,15 @@ import { register as regStretch } from '../modules/brushes/stretch.js';
 import { register as regToner } from '../modules/brushes/toner.js';
 import { register as regMagnet } from '../modules/brushes/magnet.js';
 import { register as regWetInk } from '../modules/brushes/wet-ink.js';
+import { register as regIves } from '../modules/brushes/ives-fragment.js';
+import { register as regRadialToner } from '../modules/brushes/radial-toner.js';
 import { register as regAngled } from '../modules/scanners/angled-linear.js';
 import { register as regNormal } from '../modules/scanners/normal-arc.js';
 
 const workerRegistry = new PluginRegistry();
 regImpasto(workerRegistry); regStretch(workerRegistry); regToner(workerRegistry);
 regMagnet(workerRegistry); regWetInk(workerRegistry);
+regIves(workerRegistry); regRadialToner(workerRegistry);
 regAngled(workerRegistry); regNormal(workerRegistry);
 
 self.onmessage = (e) => {

@@ -356,7 +356,7 @@ export function stepSlitSimulation(sim, deltaCursor) {
   } else {
     currBlade = resolveBladeGeometry(sim, sim.scanner, nextCursor, true);
     if (sim.prevBlade && currBlade) {
-      sweepBladeOnSim(sim, sim.prevBlade, currBlade, currBlade.metric);
+      sweepBladeOnSim(sim, sim.prevBlade, currBlade, currBlade.metric, sim.cursor, nextCursor);
       sim.prevBlade = currBlade;
     }
   }

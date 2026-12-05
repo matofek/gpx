@@ -13,6 +13,7 @@ import { registry } from './registry.js';
 import { createSlitSimulation, stepSlitSimulation } from './slit-engine.js';
 import { getScannerMaxCursor } from './slit-geometry.js';
 import { renderTerrainLayerToCanvas } from '../modules/layers/terrain-layer.js';
+import { renderBleedLayerToCanvas } from '../modules/layers/bleed-layer.js';
 
 const imageCache = new Map();
 
@@ -347,6 +348,7 @@ export class Compositor {
     this.paperCache = new Map();
     this.imageLayerCache = new Map();
     this.terrainCacheByLayer = new Map();
+    this.bleedCache = new Map();
     this.lastTerrainSolar = null;
     this.showReticle = true;
   }
@@ -380,6 +382,7 @@ export class Compositor {
     this.paperCache.clear();
     this.imageLayerCache.clear();
     this.terrainCacheByLayer.clear();
+    this.bleedCache.clear();
   }
 
   /** Vymaže cache jednej konkrétnej vrstvy (ostatné vrstvy zostanú nedotknuté) */
@@ -388,6 +391,7 @@ export class Compositor {
     this.paperCache.delete(layerId);
     this.imageLayerCache.delete(layerId);
     this.terrainCacheByLayer.delete(layerId);
+    this.bleedCache.delete(layerId);
   }
 
   /** Odstráni záznamy vrstiev, ktoré už v zásobníku neexistujú */
@@ -397,6 +401,7 @@ export class Compositor {
     for (const id of this.paperCache.keys()) if (!valid.has(id)) this.paperCache.delete(id);
     for (const id of this.imageLayerCache.keys()) if (!valid.has(id)) this.imageLayerCache.delete(id);
     for (const id of this.terrainCacheByLayer.keys()) if (!valid.has(id)) this.terrainCacheByLayer.delete(id);
+    for (const id of this.bleedCache.keys()) if (!valid.has(id)) this.bleedCache.delete(id);
   }
 
   /** Vráti záznam štrbiny pre dané ID vrstvy */
@@ -543,6 +548,17 @@ export class Compositor {
             if (onStatus) onStatus('DEM nedostupné (offline)');
           }
         }
+      } else if (layer.type === 'bleed') {
+        const track = this.gpxStore.getById(layer.params?.trackId);
+        const { points } = this.gpxStore.project(track?.id, this.W, this.H, showFooter);
+        const key = `${this.W}x${this.H}|${track?.id}|${track?.cropStartM}|${track?.cropEndM}|${track?.curveSmooth}|${JSON.stringify(this.gpxStore.transform)}|${JSON.stringify(layer.params || {})}`;
+        const cached = this.bleedCache.get(layer.id);
+        if (!cached || cached.key !== key) {
+          if (onStatus) onStatus('Počítam vodné rozpitie...');
+          const cvs = renderBleedLayerToCanvas(layer, points, this.W, this.H, this.scaleF, false);
+          this.bleedCache.set(layer.id, { key, canvas: cvs });
+          if (onStatus) onStatus(null);
+        }
       }
     }
   }
@@ -562,6 +578,7 @@ export class Compositor {
       if (!l.visible) continue;
       if (l.type === 'image' && this.imageLayerCache.has(l.id)) { hasNonPaper = true; break; }
       if (l.type === 'terrain' && this.terrainCacheByLayer.has(l.id)) { hasNonPaper = true; break; }
+      if (l.type === 'bleed' && this.bleedCache.has(l.id)) { hasNonPaper = true; break; }
       if (l.type === 'slit' && this.slitStore.get(l.id)?.hasRendered) { hasNonPaper = true; break; }
     }
     if (!hasNonPaper) return null;
@@ -581,6 +598,9 @@ export class Compositor {
         if (c) { ctx.save(); ctx.globalAlpha = op; ctx.globalCompositeOperation = blend; ctx.drawImage(c, 0, 0); ctx.restore(); }
       } else if (l.type === 'terrain') {
         const c = this.terrainCacheByLayer.get(l.id)?.canvas;
+        if (c) { ctx.save(); ctx.globalAlpha = op; ctx.globalCompositeOperation = blend; ctx.drawImage(c, 0, 0, this.W, this.H); ctx.restore(); }
+      } else if (l.type === 'bleed') {
+        const c = this.bleedCache.get(l.id)?.canvas;
         if (c) { ctx.save(); ctx.globalAlpha = op; ctx.globalCompositeOperation = blend; ctx.drawImage(c, 0, 0, this.W, this.H); ctx.restore(); }
       } else if (l.type === 'slit') {
         const e = this.slitStore.get(l.id);
@@ -726,6 +746,23 @@ export class Compositor {
           targetCtx.drawImage(c, 0, 0, W, H);
           targetCtx.restore();
         }
+      } else if (layer.type === 'bleed') {
+        const c = this.bleedCache.get(layer.id)?.canvas;
+        if (c) {
+          targetCtx.save();
+          targetCtx.globalAlpha = op * underSmearedFactor;
+          targetCtx.globalCompositeOperation = blend;
+          targetCtx.drawImage(c, 0, 0, W, H);
+          targetCtx.restore();
+        }
+      } else if (layer.type === 'bleed') {
+        if (onProgress) onProgress(Math.max(6, Math.round((slitDone / Math.max(1, slitLayers.length)) * 90)), `Rozpitie: ${layer.name}...`);
+        const track = this.gpxStore.getById(layer.params?.trackId);
+        const { points } = this.gpxStore.project(track?.id, simW, simH, showFooter);
+        const bCvs = renderBleedLayerToCanvas(layer, points, simW, simH, scaleF, true);
+        simCtx.save(); simCtx.globalAlpha = op; simCtx.globalCompositeOperation = blend; simCtx.drawImage(bCvs, 0, 0); simCtx.restore();
+        nonPaperCtx.save(); nonPaperCtx.globalAlpha = op; nonPaperCtx.globalCompositeOperation = blend; nonPaperCtx.drawImage(bCvs, 0, 0); nonPaperCtx.restore();
+        hasNonPaperUnderlay = true;
       } else if (layer.type === 'slit') {
         const entry = this.slitStore.get(layer.id);
         if (!entry) continue;

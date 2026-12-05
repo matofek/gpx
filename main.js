@@ -18,14 +18,18 @@ import { register as regStretch } from './modules/brushes/stretch.js';
 import { register as regToner } from './modules/brushes/toner.js';
 import { register as regMagnet } from './modules/brushes/magnet.js';
 import { register as regWetInk } from './modules/brushes/wet-ink.js';
+import { register as regIves } from './modules/brushes/ives-fragment.js';
+import { register as regRadialToner } from './modules/brushes/radial-toner.js';
 import { register as regAngledLinear } from './modules/scanners/angled-linear.js';
 import { register as regNormalArc } from './modules/scanners/normal-arc.js';
 import { register as regTerrain, terrainLayerPlugin } from './modules/layers/terrain-layer.js';
+import { register as regBleed, bleedLayerPlugin } from './modules/layers/bleed-layer.js';
 
 regImpasto(registry); regStretch(registry); regToner(registry);
 regMagnet(registry); regWetInk(registry);
+regIves(registry); regRadialToner(registry);
 regAngledLinear(registry); regNormalArc(registry);
-regTerrain(registry);
+regTerrain(registry); regBleed(registry);
 
 const app = {
   aspect: 'b1-portrait',
@@ -575,6 +579,7 @@ function renderLayerInspector() {
 
   if (layer.type === 'slit') renderSlitInspector(layer);
   else if (layer.type === 'terrain') renderTerrainInspector(layer);
+  else if (layer.type === 'bleed') renderBleedInspector(layer);
   else if (layer.type === 'image') renderImageInspector(layer);
   else if (layer.type === 'paper') renderPaperInspector(layer);
   else if (layer.type === 'vector') renderVectorInspector(layer);
@@ -786,6 +791,43 @@ function renderSlitInspector(layer) {
   });
   sec3.querySelector('#slitColorMetric').addEventListener('change', (e) => { p.colorMetric = e.target.value; rebuildThis(); });
   sec3.querySelector('#slitStroke').addEventListener('input', (e) => { p.strokeWidth = +e.target.value; sec3.querySelector('#slitStrokeVal').textContent = `${p.strokeWidth} px`; debouncedRebuildActiveSlit(); });
+}
+
+
+function renderBleedInspector(layer) {
+  const sec = document.createElement('div');
+  sec.className = 'section';
+  sec.innerHTML = `
+    <div class="section-head">
+      <span class="section-title">Rozpitie · Voda &amp; Akryl (bez štrbiny)</span>
+      <button id="btnRefreshBleed" class="sm">↺ Prepočítať</button>
+    </div>
+    <div class="mono-small" style="margin-bottom:8px; line-height:1.35;">
+      Organické kapilárne vlákna, vodné vlny &amp; coffee-ring okraje priamo z GPX trasy.
+    </div>
+    <div class="control-group">
+      <label class="control-label" style="display:block; margin-bottom:4px;">GPX trasa</label>
+      <select id="bleedTrackSel">${buildTrackSelectorHtml(layer.params.trackId)}</select>
+    </div>
+    <div id="bleedSchemaWrap" class="control-divider"></div>
+  `;
+  el.layerInspector.appendChild(sec);
+
+  const triggerUpdate = () => {
+    compositor.invalidateLayer(layer.id);
+    refreshDisplayPreservingSlits({ refreshLiveSliceIfUncommitted: false });
+  };
+
+  sec.querySelector('#bleedTrackSel').addEventListener('change', (e) => {
+    layer.params.trackId = e.target.value || null;
+    triggerUpdate();
+  });
+  sec.querySelector('#btnRefreshBleed').addEventListener('click', triggerUpdate);
+
+  buildSchemaControls(sec.querySelector('#bleedSchemaWrap'), bleedLayerPlugin.params, layer.params, {
+    onInput: () => { compositor.invalidateLayer(layer.id); debouncedRefreshStatic(); },
+    onChange: () => triggerUpdate()
+  });
 }
 
 function renderTerrainInspector(layer) {

@@ -18,6 +18,7 @@ export const LAYER_TYPE_META = {
   paper:   { label: 'Papier / Pozadie',  tag: 'PAP', defaultName: 'Papier & zrno' },
   image:   { label: 'Podkladové PNG',    tag: 'IMG', defaultName: 'Podkladové PNG' },
   terrain: { label: 'GPS Reliéf (DEM)',  tag: 'DEM', defaultName: 'GPS Reliéf' },
+  bleed:   { label: 'Rozpitie (Voda & Akryl)', tag: 'VOD', defaultName: 'Rozpitie GPX' },
   slit:    { label: 'Štrbina (GPX)',     tag: 'ŠTR', defaultName: 'Štrbina GPX' },
   vector:  { label: 'Vektorová stopa',   tag: 'VEK', defaultName: 'Vektorová stopa' },
   footer:  { label: 'Švajčiarska pätka', tag: 'TYP', defaultName: 'Typografická pätka' }
@@ -49,6 +50,28 @@ export function createLayer(type, overrides = {}) {
       tintDark: '#1b1e24', tintLight: '#f3efe6',
       contourInterval: 25, contourMajorEvery: 5, contourColor: '#18181b', contourOpacity: 65,
       ditherMode: 'none', ditherScale: 1.0, ditherLevels: 3
+    };
+  } else if (type === 'bleed') {
+    base.params = {
+      trackId: null,
+      colorMode: 'ink',
+      inkColor: '#111214',
+      palette: 'swiss',
+      colorMetric: 'grade',
+      coreWidth: 7,
+      bleedRadius: 145,
+      filamentLength: 34,
+      filamentDensity: 78,
+      bloomWaves: 3,
+      coffeeRing: 72,
+      waterDilution: 58,
+      organicWarp: 64,
+      granulation: 48,
+      wetZone: 'track-wash',
+      flowAngle: 125,
+      flowPull: 35,
+      modMetric: 'grade',
+      modDepth: 55
     };
   } else if (type === 'slit') {
     base.params = {
