@@ -154,7 +154,7 @@ export function sweepBladeOnSim(sim, prevB, currB, normMetric, startCursor, endC
   } else {
     maxDisp = Math.max(Math.hypot(currB.x0 - prevB.x0, currB.y0 - prevB.y0), Math.hypot(currB.x1 - prevB.x1, currB.y1 - prevB.y1));
   }
-  if (maxDisp < 0.05) return;
+  if (maxDisp < 0.05 && !brush?.ignoreMinDisp) return;
 
   const invScaleF = 1 / scaleF;
   const maxSubSteps = isCurvedArc ? Math.max(64, Math.round(160 * scaleF)) : Math.max(48, Math.round(64 * scaleF));

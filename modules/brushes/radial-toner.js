@@ -1,16 +1,15 @@
 /* ==========================================================================
- * ŠTRBINA // GPX v2 — Štetec: Radiálny toner (od stredu trasy smerom von)
- * Mokrý toner/atrament bez pozdĺžneho rozmazávania za čepeľou — pigment sa
- * šíri a modifikuje kolmo od osi GPX trasy smerom von (zrno, paletový posun,
- * kapilárny lem alebo kolmé mikrovlákna)
+ * ŠTRBINA // GPX v2 — Štetec: Kolmý profil (dynamická krivka, prechod od osi)
+ * Žiadne laserové šmúhy — exaktná rasterizácia plynulej krivky s dynamickou
+ * hrúbkou (podľa GPX metrík), kde sa farba plynulo alebo v krokoch mení
+ * kolmo od stredovej osi (u = 0) až po vonkajší okraj krivky (u = 1).
  * ========================================================================== */
 
 import {
   DEFAULT_PALETTES, clamp, lerp, smoothstep, catmullRom,
-  hexToRgb, sampleColorStops, getPointMetricNorm,
-  posterCrispGrain, valNoise2D, fastNoise
+  hexToRgb, sampleColorStops, getPointMetricNorm, posterCrispGrain
 } from '../../core/utils.js';
-import { splatPixelToSim } from '../../core/slit-engine.js';
+import { getScannerMaxCursor } from '../../core/slit-geometry.js';
 
 function getActivePaletteStops(cfg) {
   const palKey = cfg.palette || 'swiss';
@@ -28,228 +27,307 @@ function getActivePaletteStops(cfg) {
 
 export const radialTonerBrush = {
   id: 'radial-toner',
-  name: 'Radiálny toner',
-  description: 'Toner/atrament bez šmúh — modifikuje sa od stredu trasy von',
+  name: 'Kolmý profil',
+  description: 'Dynamická krivka — prechod farby kolmo od osi po okraj',
   order: 55,
-  depositScale: 0.78,
-  needsBgSource: true,
+  depositScale: 1.0,
+  ignoreMinDisp: true,
   params: [
-    { key: 'radialReach', label: 'Dosah šírenia od osi trasy',      type: 'range', min: 10,   max: 320, step: 2, default: 85, unit: ' px' },
+    { key: 'ribbonWidth', label: 'Základná hrúbka krivky', type: 'range', min: 8, max: 280, step: 2, default: 72, unit: ' px' },
     {
-      key: 'outwardMode', label: 'Modifikácia smerom od osi von', type: 'select', default: 'toner-dissolve',
+      key: 'thicknessMetric', label: 'Dynamickú hrúbku krivky riadi', type: 'select', default: 'speed',
       options: [
-        { value: 'toner-dissolve',       label: 'Rozpad tonera (sýta os → jemný prach)' },
-        { value: 'palette-drift',        label: 'Farebný posun cez paletu smerom von' },
-        { value: 'capillary-ring',       label: 'Kapilárny lem (mokrý tmavý okraj)' },
-        { value: 'perpendicular-fibers', label: 'Kolmé vlákna od osi trasy' }
+        { value: 'speed',     label: 'Rýchlosť (GPX km/h)' },
+        { value: 'grade',     label: 'Sklon terénu (%)' },
+        { value: 'ele',       label: 'Nadmorská výška (m)' },
+        { value: 'hr',        label: 'Srdcový tep (HR bpm)' },
+        { value: 'curvature', label: 'Krivosť zákrut (geometria)' },
+        { value: 'manual',    label: 'Konštantná hrúbka' }
       ]
     },
-    { key: 'coreWidth',   label: 'Šírka sýteho jadra na osi',       type: 'range', min: 5,    max: 80,  step: 1, default: 22, unit: '%' },
-    { key: 'tonerGrain',  label: 'Tonerové zrno & kapilárna textúra',type: 'range', min: 0,   max: 100, step: 2, default: 68, unit: '%' },
-    { key: 'asymmetry',   label: 'Asymetria šírenia (−ľavá / +pravá)',type: 'range', min: -100, max: 100, step: 5, default: 0,  unit: '%' }
+    { key: 'thicknessDepth', label: 'Rozsah dynamickej hrúbky', type: 'range', min: 0, max: 100, step: 2, default: 75, unit: '%' },
+    {
+      key: 'gradientMode', label: 'Kolmý prechod farby v profile', type: 'select', default: 'axis-to-edge',
+      options: [
+        { value: 'axis-to-edge',        label: 'Od osi po okraj (Min → Max)' },
+        { value: 'edge-to-axis',        label: 'Od okraja k osi (Max → Min)' },
+        { value: 'across-profile',      label: 'Naprieč profilom (zľava doprava)' },
+        { value: 'metric-core-to-edge', label: 'GPX metrika na osi → posun k okraju' }
+      ]
+    },
+    { key: 'gradientBias', label: 'Krivka prechodu (stred ↔ okraj)', type: 'range', min: 20, max: 300, step: 5, default: 100, unit: '%' },
+    { key: 'colorSteps',   label: 'Kroky pásov (0 = plynulý prechod)', type: 'range', min: 0, max: 12, step: 1, default: 0, unit: '' },
+    { key: 'tonerGrain',   label: 'Tonerové zrno v prechode (riso)',  type: 'range', min: 0, max: 100, step: 2, default: 28, unit: '%' },
+    { key: 'edgeSoftness', label: 'Mäkkosť vonkajšieho okraja',       type: 'range', min: 0, max: 100, step: 2, default: 6,  unit: '%' },
+    { key: 'asymmetry',    label: 'Asymetria profilu (−ľavá / +pravá)',type: 'range', min: -100, max: 100, step: 5, default: 0, unit: '%' },
+    {
+      key: 'crossingMode', label: 'Kríženie trasy cez samu seba', type: 'select', default: 'overpaint',
+      options: [
+        { value: 'overpaint', label: 'Prekrytie (novší úsek ponad starší)' },
+        { value: 'merge',     label: 'Plynulé zliatie podľa vzdialenosti od osi' }
+      ]
+    }
   ],
 
   onInit(sim) {
-    sim.radialLastPtCursor = -1;
-    // Aby pri pomalom posune alebo zastavení nenaskladal nepriehľadné hrudky na tom istom mieste
-    sim.radialVisited = new Float32Array(sim.W * sim.H);
+    const size = sim.W * sim.H;
+    // Per-pixel pamäť najmenšej normalizovanej vzdialenosti u (0 = os, 1 = okraj) a ID segmentu
+    sim.ribbonMinU = new Float32Array(size);
+    sim.ribbonMinU.fill(1e9);
+    sim.ribbonSegId = new Int32Array(size);
+    sim.ribbonSegId.fill(-1);
+    sim.ribbonSegCounter = 0;
+    sim.ribbonLastSpine = null;
+    sim.ribbonLastIdx = -1;
   },
 
   customSweep(sim, ctx) {
-    const {
-      prevB, currB, startCursor, endCursor,
-      drawRoute, hasBgSmear, invScaleF
-    } = ctx;
+    const { startCursor, endCursor, drawRoute, invScaleF } = ctx;
+    if (!drawRoute) return;
 
     const pts = sim.points;
     if (!pts || pts.length < 2) return;
 
     const { W, H, scaleF, cfg } = sim;
     const bp = cfg.brushParams || {};
-    const baseReachPx = clamp(bp.radialReach ?? 85, 8, 400) * scaleF;
-    const outwardMode = bp.outwardMode || 'toner-dissolve';
-    const coreFrac = clamp((bp.coreWidth ?? 22) / 100, 0.04, 0.85);
-    const grainAmp = clamp((bp.tonerGrain ?? 68) / 100, 0, 1);
-    const asym = clamp((bp.asymmetry ?? 0) / 100, -1, 1);
 
-    const retStrength = clamp((cfg.retention ?? 84) / 100, 0.15, 0.99);
-    const pickupStrength = clamp((cfg.pickup ?? 78) / 100, 0.1, 1.0);
-    const texStrength = clamp((cfg.texture ?? 52) / 100, 0, 1);
-    const modDepth = (cfg.modMetric === 'manual' || (cfg.modMetric === 'hr' && !sim.hasHr))
+    const baseHalfPx = clamp(bp.ribbonWidth ?? 72, 4, 400) * 0.5 * scaleF;
+    const thickMetric = bp.thicknessMetric || 'speed';
+    const thickDepth = (thickMetric === 'manual' || (thickMetric === 'hr' && !sim.hasHr))
       ? 0
-      : clamp((cfg.modDepth ?? 65) / 100, 0, 1);
+      : clamp((bp.thicknessDepth ?? 75) / 100, 0, 1);
 
+    const gradientMode = bp.gradientMode || 'axis-to-edge';
+    const gamma = clamp((bp.gradientBias ?? 100) / 100, 0.2, 3.0);
+    const colorSteps = Math.round(clamp(bp.colorSteps ?? 0, 0, 12));
+    const tonerGrain = clamp((bp.tonerGrain ?? 28) / 100, 0, 1);
+    const edgeSoftFrac = clamp((bp.edgeSoftness ?? 6) / 100, 0, 0.95);
+    const asym = clamp((bp.asymmetry ?? 0) / 100, -1, 1);
+    const crossingMode = bp.crossingMode || 'overpaint';
+
+    // Globálne modulačné posuvníky vrstvy (šírka / hrúbka / krytie) zostávajú rešpektované
+    const globalWidthMetric = cfg.widthMetric || 'manual';
+    const globalWidthDepth = (globalWidthMetric === 'manual' || (globalWidthMetric === 'hr' && !sim.hasHr))
+      ? 0
+      : clamp((cfg.widthDepth ?? 0) / 100, 0, 1);
+    const masterOpacity = clamp((cfg.pickup ?? 78) / 100 * 1.15, 0.15, 1.0);
+    const colorMetric = cfg.colorMetric || 'grade';
     const stops = getActivePaletteStops(cfg);
     const enabledStops = cfg.enabledStops || [true, true, true, true];
-    const colorMetric = cfg.colorMetric || 'grade';
-    const isMono = colorMetric === 'mono';
 
-    const paintR = sim.paintR, paintG = sim.paintG, paintB = sim.paintB, paintA = sim.paintA;
-    const visited = sim.radialVisited;
-    const bgPixels = sim.bgPixels;
-    const bgSrc = sim.bgSourcePixels;
+    const leftScale = clamp(1 - asym, 0.12, 1.88);
+    const rightScale = clamp(1 + asym, 0.12, 1.88);
+    const aaPx = Math.max(0.75, 0.85 * scaleF);
 
-    // Určíme úsek indexov GPX trasy, ktorý práve prechádzame (funguje pre uhlový aj normálový skener)
+    // Namapovanie kurzora skenera na súvislý rozsah indexov GPX krivky
+    const nPts = pts.length;
     const isUnidir = cfg.scannerId === 'angled-linear' && cfg.scannerParams?.directionMode === 'unidirectional';
     let cStart, cEnd;
 
-    if (!isUnidir && startCursor !== undefined && endCursor !== undefined && endCursor > startCursor) {
-      cStart = clamp(startCursor, 0, pts.length - 1);
-      cEnd = clamp(endCursor, 0, pts.length - 1);
+    if (!isUnidir && startCursor !== undefined && endCursor !== undefined) {
+      cStart = clamp(startCursor, 0, nPts - 1);
+      cEnd = clamp(endCursor, 0, nPts - 1);
     } else {
-      // Pri jednosmernom priechode cez plátno zmapujeme priebeh kurzora na priebeh GPX trasy
-      const maxC = Math.max(1, Math.hypot(W, H));
+      const maxC = Math.max(1, getScannerMaxCursor(sim, sim.scanner));
       const f0 = clamp((startCursor ?? 0) / maxC, 0, 1);
-      const f1 = clamp((endCursor ?? (startCursor ?? 0) + 2) / maxC, 0, 1);
-      cStart = f0 * (pts.length - 1);
-      cEnd = Math.max(cStart + 0.1, f1 * (pts.length - 1));
+      const f1 = clamp((endCursor ?? maxC) / maxC, 0, 1);
+      cStart = f0 * (nPts - 1);
+      cEnd = f1 * (nPts - 1);
     }
 
-    // Spočítame dĺžku oblúka pre rovnomerné kolmé vzorkovanie bez medzier
-    const nPts = pts.length;
+    // Nadviažeme presne tam, kde sme skončili v predošlom kroku (žiadne medzery ani preskakovanie)
+    if (sim.ribbonLastIdx >= 0) {
+      cStart = Math.min(cStart, sim.ribbonLastIdx);
+    }
+    if (cEnd <= cStart + 1e-5) return;
+
+    // Vypočítame dĺžku oblúka pre jemné Catmull-Rom vzorkovanie (~2.4 px krok)
     const iStart = clamp(Math.floor(cStart), 0, nPts - 2);
     const iEnd = clamp(Math.ceil(cEnd), iStart + 1, nPts - 1);
     let arcPx = 0;
     for (let i = iStart + 1; i <= iEnd; i++) {
       arcPx += Math.hypot(pts[i].cx - pts[i - 1].cx, pts[i].cy - pts[i - 1].cy);
     }
-    const alongSteps = Math.max(2, Math.min(Math.round(220 * scaleF), Math.ceil(arcPx * 1.15)));
+    const targetSegPx = Math.max(1.8, 2.4 * scaleF);
+    const steps = Math.max(1, Math.min(Math.round(400 * scaleF), Math.ceil(arcPx / targetSegPx)));
 
-    // Ľavé a pravé rozpätie podľa asymetrie
-    const leftScale = clamp(1 - asym, 0.08, 1.85);
-    const rightScale = clamp(1 + asym, 0.08, 1.85);
-    const radialStep = Math.max(0.75, 0.85 * scaleF);
-
-    for (let s = 0; s <= alongSteps; s++) {
-      const uStep = alongSteps > 0 ? s / alongSteps : 1;
-      const cur = lerp(cStart, cEnd, uStep);
+    const sampleSpine = (cur) => {
       const i0 = Math.min(nPts - 2, Math.floor(cur));
       const i1 = i0 + 1;
       const f = cur - i0;
-
       const a = pts[i0], b = pts[i1];
       const p0 = pts[Math.max(0, i0 - 1)], p3 = pts[Math.min(nPts - 1, i1 + 1)];
 
-      // Hladká Catmull-Rom os trasy a jej normála (žiadne rozmazávanie, čisté kolmé šírenie)
-      const cx = catmullRom(p0.cx, a.cx, b.cx, p3.cx, f);
-      const cy = catmullRom(p0.cy, a.cy, b.cy, p3.cy, f);
-      const smoothAng = catmullRom(p0.ang, a.ang, b.ang, p3.ang, f);
-      const nx = -Math.sin(smoothAng);
-      const ny = Math.cos(smoothAng);
+      const x = catmullRom(p0.cx, a.cx, b.cx, p3.cx, f);
+      const y = catmullRom(p0.cy, a.cy, b.cy, p3.cy, f);
 
-      const mVal = lerp(getPointMetricNorm(a, cfg.modMetric), getPointMetricNorm(b, cfg.modMetric), f);
-      const cVal = lerp(getPointMetricNorm(a, colorMetric), getPointMetricNorm(b, colorMetric), f);
-      const baseRgb = sampleColorStops(stops, enabledStops, cVal, isMono);
+      const tNorm = lerp(getPointMetricNorm(a, thickMetric), getPointMetricNorm(b, thickMetric), f);
+      let r = baseHalfPx * lerp(1.0, 0.14 + tNorm * 1.72, thickDepth);
 
-      // Dosah modulovaný GPX metrikou + dĺžkou ťahu (retention)
-      const reach = baseReachPx * (0.45 + retStrength * 0.85) * lerp(1.0, 0.32 + mVal * 1.35, modDepth);
-      const maxLeft = reach * leftScale;
-      const maxRight = reach * rightScale;
+      if (globalWidthDepth > 0.001) {
+        const gwNorm = lerp(getPointMetricNorm(a, globalWidthMetric), getPointMetricNorm(b, globalWidthMetric), f);
+        r *= lerp(1.0, 0.2 + gwNorm * 1.4, globalWidthDepth);
+      }
+      r = Math.max(1.5 * scaleF, r);
 
-      // Vzorkujeme od osi smerom doľava aj doprava
-      for (const side of [-1, 1]) {
-        const sideReach = side < 0 ? maxLeft : maxRight;
-        if (sideReach < 2) continue;
-        const rSteps = Math.max(2, Math.ceil(sideReach / radialStep));
+      const cNorm = lerp(getPointMetricNorm(a, colorMetric), getPointMetricNorm(b, colorMetric), f);
+      return {
+        x, y,
+        rL: r * leftScale,
+        rR: r * rightScale,
+        cNorm
+      };
+    };
 
-        // Organická modulácia dĺžky na tomto mieste trasy (pre vlákna a nepravidelný okraj)
-        const alongCoord = cur * 0.9 + side * 31.7;
-        const edgeNoise = valNoise2D(alongCoord * 0.35, side * 5.2) + 0.5;
-        const fineFib = valNoise2D(alongCoord * 2.8, side * 11.4) + 0.5;
-        const effReach = sideReach * (0.65 + edgeNoise * 0.55);
+    const paintR = sim.paintR, paintG = sim.paintG, paintB = sim.paintB, paintA = sim.paintA;
+    const minUArr = sim.ribbonMinU;
+    const segIdArr = sim.ribbonSegId;
 
-        for (let rs = 0; rs <= rSteps; rs++) {
-          const dist = (rs / rSteps) * effReach;
-          const u = dist / Math.max(1, effReach); // 0 = stred trasy, 1 = vonkajší okraj
-          const px = cx + nx * (side * dist);
-          const py = cy + ny * (side * dist);
-          if (px < 1 || px >= W - 2 || py < 1 || py >= H - 2) break;
+    // Prah počtu sub-segmentov, po ktorom považujeme prechod za reálne kríženie trasy (nie spoj)
+    const selfOverlapGap = Math.max(14, Math.ceil((baseHalfPx * 2.2) / targetSegPx));
 
-          const ix = px | 0;
-          const iy = py | 0;
-          const pIdx = iy * W + ix;
+    let prevS = sim.ribbonLastSpine || sampleSpine(cStart);
 
-          // Mierkovo nezávislé tonerové mikrozrno
-          const crisp = posterCrispGrain(px, py, invScaleF); // [-0.5..0.5]
-          const capNoise = valNoise2D(px * invScaleF * 0.16, py * invScaleF * 0.16);
-          const coreFactor = 1 - smoothstep(coreFrac * 0.45, coreFrac * 1.25, u);
+    for (let s = 1; s <= steps; s++) {
+      const cur = lerp(cStart, cEnd, s / steps);
+      const currS = sampleSpine(cur);
 
-          let outR = baseRgb[0];
-          let outG = baseRgb[1];
-          let outB = baseRgb[2];
-          let density = 0;
+      const sdx = currS.x - prevS.x;
+      const sdy = currS.y - prevS.y;
+      const segLen = Math.hypot(sdx, sdy);
+      if (segLen < 0.05) {
+        prevS = currS;
+        continue;
+      }
 
-          if (outwardMode === 'toner-dissolve') {
-            // Husté jadro -> smerom von sa rozpadá do jemného zrna bez šmúh
-            const envelope = Math.pow(Math.max(0, 1 - u), 1.35);
-            const stipple = smoothstep(u - 0.18, u + 0.35, 0.52 + crisp * (0.6 + grainAmp * 0.75) + capNoise * 0.45);
-            density = Math.max(coreFactor, envelope * lerp(1.0, stipple, grainAmp * 0.88 + 0.12));
-          } else if (outwardMode === 'palette-drift') {
-            // Smerom od osi prechádza farbami aktívnej palety!
-            const shiftedT = clamp(cVal + (u - coreFrac) * (0.75 + texStrength * 0.65) * side, 0, 1);
-            const driftRgb = sampleColorStops(stops, enabledStops, shiftedT, false);
-            const blendT = smoothstep(coreFrac * 0.5, 0.85, u);
-            outR = lerp(baseRgb[0], driftRgb[0], blendT);
-            outG = lerp(baseRgb[1], driftRgb[1], blendT);
-            outB = lerp(baseRgb[2], driftRgb[2], blendT);
-            const env = Math.pow(Math.max(0, 1 - u), 1.15);
-            density = Math.max(coreFactor, env * clamp(0.85 + crisp * grainAmp * 1.1, 0.1, 1));
-          } else if (outwardMode === 'capillary-ring') {
-            // Mokrý stred sa smerom von zosvetlí a na hrane u ≈ 0.85 vytvorí tmavý tonerový lem
-            const body = Math.pow(Math.max(0, 1 - u), 1.8) * 0.65;
-            const ring = Math.exp(-Math.pow((u - 0.84) / 0.11, 2)) * (0.55 + texStrength * 0.45);
-            const gran = clamp(0.82 + (crisp * 0.8 + capNoise * 0.6) * grainAmp, 0.15, 1.25);
-            density = Math.max(coreFactor, (body + ring) * gran);
-            // Okrajový lem mierne stmavne (usadený pigment)
-            if (ring > 0.15) {
-              const dk = 1 - ring * 0.24;
-              outR *= dk; outG *= dk; outB *= dk;
-            }
-          } else if (outwardMode === 'perpendicular-fibers') {
-            // Ostré kolmé mikrovlákna vybiehajúce od osi
-            const fibLimit = 0.25 + Math.pow(fineFib, 1.25) * 0.78;
-            if (u > fibLimit && coreFactor < 0.05) continue;
-            const alongFade = 1 - smoothstep(fibLimit * 0.2, fibLimit, u);
-            const strand = smoothstep(0.25, 0.82, fineFib) * clamp(0.85 + crisp * grainAmp, 0.2, 1.2);
-            density = Math.max(coreFactor, alongFade * strand);
-          }
+      const ux = sdx / segLen;
+      const uy = sdy / segLen;
+      const segNo = sim.ribbonSegCounter++;
 
-          // Ochrana pred nadmerným hromadením na rovnakom pixeli (zachová jemnú tonalitu)
-          const targetAlpha = clamp(density * pickupStrength * 0.88, 0, 0.98);
-          if (targetAlpha < 0.012) continue;
+      const maxR = Math.max(prevS.rL, prevS.rR, currS.rL, currS.rR) + aaPx + 1.5;
+      const x0 = Math.max(0, Math.floor(Math.min(prevS.x, currS.x) - maxR));
+      const x1 = Math.min(W - 1, Math.ceil(Math.max(prevS.x, currS.x) + maxR));
+      const y0 = Math.max(0, Math.floor(Math.min(prevS.y, currS.y) - maxR));
+      const y1 = Math.min(H - 1, Math.ceil(Math.max(prevS.y, currS.y) + maxR));
 
-          if (drawRoute) {
-            const prevVis = visited[pIdx];
-            const deltaA = targetAlpha - prevVis * 0.85;
-            if (deltaA > 0.01) {
-              visited[pIdx] = Math.max(prevVis, targetAlpha);
-              const fx = px - ix, fy = py - iy;
-              const dA = clamp(deltaA * 0.65, 0, 0.92);
-              splatPixelToSim(paintR, paintG, paintB, paintA, pIdx,         outR, outG, outB, dA * (1 - fx) * (1 - fy));
-              splatPixelToSim(paintR, paintG, paintB, paintA, pIdx + 1,     outR, outG, outB, dA * fx * (1 - fy));
-              splatPixelToSim(paintR, paintG, paintB, paintA, pIdx + W,     outR, outG, outB, dA * (1 - fx) * fy);
-              splatPixelToSim(paintR, paintG, paintB, paintA, pIdx + W + 1, outR, outG, outB, dA * fx * fy);
+      for (let iy = y0; iy <= y1; iy++) {
+        const py = iy + 0.5;
+        const vy = py - prevS.y;
+        const rowOff = iy * W;
+
+        for (let ix = x0; ix <= x1; ix++) {
+          const px = ix + 0.5;
+          const vx = px - prevS.x;
+
+          // Presná kolmá projekcia pixelu na úsečku osi krivky
+          const proj = vx * ux + vy * uy;
+          const t = clamp(proj / segLen, 0, 1);
+          const qx = prevS.x + ux * (t * segLen);
+          const qy = prevS.y + uy * (t * segLen);
+
+          const dx = px - qx;
+          const dy = py - qy;
+          const dist = Math.hypot(dx, dy);
+
+          // Určenie strany krivky (ľavá = -1, pravá = +1)
+          const cross = ux * dy - uy * dx;
+          const side = cross >= 0 ? 1 : -1;
+          const localR = side < 0 ? lerp(prevS.rL, currS.rL, t) : lerp(prevS.rR, currS.rR, t);
+
+          if (dist > localR + aaPx) continue;
+
+          // Normalizovaná kolmá súradnica: u = 0 na osi krivky, u = 1 na vonkajšom okraji
+          const u = clamp(dist / Math.max(0.5, localR), 0, 1);
+          const pIdx = rowOff + ix;
+          const prevSeg = segIdArr[pIdx];
+          const isDistantCrossing = (prevSeg >= 0 && (segNo - prevSeg) >= selfOverlapGap);
+
+          // Zabraňuje akémukoľvek hromadeniu / laserovému prepaľovaniu na spojoch a zákrutách
+          if (prevSeg >= 0) {
+            if (!isDistantCrossing || crossingMode === 'merge') {
+              if (u >= minUArr[pIdx]) continue;
             }
           }
 
-          // Ak je zapnutý affectUnderlay, jemne rozptýli podkladové pixely smerom od osi (bez ťahania šmúh!)
-          if (hasBgSmear && bgPixels && bgSrc && u > coreFrac * 0.5) {
-            const scatterPx = (0.3 + u * 2.4) * (0.4 + grainAmp * 1.4) * scaleF;
-            const jitter = fastNoise(pIdx + (rs << 8)) * scatterPx;
-            const sX = clamp(Math.round(px - nx * side * Math.abs(jitter) * 1.6), 0, W - 1);
-            const sY = clamp(Math.round(py - ny * side * Math.abs(jitter) * 1.6), 0, H - 1);
-            const sj = (sY * W + sX) * 4;
-            const dj = pIdx * 4;
-            const mix = clamp(density * 0.35 * (0.5 + grainAmp * 0.5), 0, 0.6);
-            const invM = 1 - mix;
-            bgPixels[dj]     = bgPixels[dj]     * invM + bgSrc[sj]     * mix;
-            bgPixels[dj + 1] = bgPixels[dj + 1] * invM + bgSrc[sj + 1] * mix;
-            bgPixels[dj + 2] = bgPixels[dj + 2] * invM + bgSrc[sj + 2] * mix;
-            bgPixels[dj + 3] = Math.max(bgPixels[dj + 3], bgSrc[sj + 3]);
+          // Výpočet alfy hrany (ostrá antialiasovaná hrana alebo voliteľne zjemnený okraj)
+          let edgeAlpha;
+          if (edgeSoftFrac <= 0.01) {
+            edgeAlpha = 1 - smoothstep(localR - aaPx, localR + aaPx, dist);
+          } else {
+            const innerEdge = localR * (1 - edgeSoftFrac);
+            edgeAlpha = 1 - smoothstep(innerEdge, localR + aaPx, dist);
+          }
+          const finalA = edgeAlpha * masterOpacity;
+          if (finalA < 0.005) continue;
+
+          // Výpočet kolmého farebného parametra gradT v [0, 1]
+          let gradT;
+          if (gradientMode === 'axis-to-edge') {
+            gradT = Math.pow(u, gamma);
+          } else if (gradientMode === 'edge-to-axis') {
+            gradT = 1 - Math.pow(u, gamma);
+          } else if (gradientMode === 'across-profile') {
+            const sNorm = clamp((side * u + 1) * 0.5, 0, 1);
+            gradT = Math.pow(sNorm, gamma);
+          } else {
+            // 'metric-core-to-edge': farba na osi vychádza z GPX metriky a smerom k okraju sa posúva paletou
+            const cCore = lerp(prevS.cNorm, currS.cNorm, t);
+            const shift = Math.pow(u, gamma) * (cCore < 0.5 ? 1.0 - cCore : -cCore);
+            gradT = clamp(cCore + shift, 0, 1);
+          }
+
+          // Mierkovo nezávislé tonerové mikrozrno (risograph dither v prechode, žiadne diery v alfe)
+          let grainVal = 0;
+          if (tonerGrain > 0.01) {
+            grainVal = posterCrispGrain(ix, iy, invScaleF);
+            gradT = clamp(gradT + grainVal * tonerGrain * 0.42, 0, 1);
+          }
+
+          // Voliteľná posterizácia do ostrých paralelných farebných pásov
+          if (colorSteps >= 2) {
+            gradT = Math.floor(clamp(gradT, 0, 0.9999) * colorSteps) / (colorSteps - 1);
+          }
+
+          const rgb = sampleColorStops(stops, enabledStops, gradT, false);
+          let outR = rgb[0], outG = rgb[1], outB = rgb[2];
+          if (tonerGrain > 0.01) {
+            const lumShift = grainVal * tonerGrain * 18;
+            outR = clamp(outR + lumShift, 0, 255);
+            outG = clamp(outG + lumShift, 0, 255);
+            outB = clamp(outB + lumShift, 0, 255);
+          }
+
+          // Čistý zápis bez laserového sčítavania
+          if (isDistantCrossing && crossingMode === 'overpaint') {
+            // Fyzické prekrytie (Porter-Duff source-over) keď sa trasa kríži sama cez seba
+            const oldA = paintA[pIdx];
+            const inv = 1 - finalA;
+            const outA = finalA + oldA * inv;
+            if (outA > 0.001) {
+              paintR[pIdx] = (outR * finalA + paintR[pIdx] * oldA * inv) / outA;
+              paintG[pIdx] = (outG * finalA + paintG[pIdx] * oldA * inv) / outA;
+              paintB[pIdx] = (outB * finalA + paintB[pIdx] * oldA * inv) / outA;
+              paintA[pIdx] = outA > 1 ? 1 : outA;
+            }
+            segIdArr[pIdx] = segNo;
+            minUArr[pIdx] = u;
+          } else {
+            // Bezšvové priame priradenie (exaktná najkratšia kolmá vzdialenosť od osi krivky)
+            paintR[pIdx] = outR;
+            paintG[pIdx] = outG;
+            paintB[pIdx] = outB;
+            paintA[pIdx] = finalA;
+            segIdArr[pIdx] = segNo;
+            minUArr[pIdx] = u;
           }
         }
       }
+
+      prevS = currS;
     }
+
+    sim.ribbonLastSpine = prevS;
+    sim.ribbonLastIdx = cEnd;
   }
 };
 
