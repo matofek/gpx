@@ -93,7 +93,29 @@ export function createLayer(type, overrides = {}) {
     base.params = { trackId: null, customTitle: '', showStats: true };
   }
 
-  return { ...base, ...overrides, params: { ...base.params, ...(overrides.params || {}) } };
+  const ov = overrides ? deepClone(overrides) : {};
+  const ovP = (ov.params && typeof ov.params === 'object') ? ov.params : {};
+  const mergedParams = { ...base.params, ...ovP };
+
+  if (type === 'slit') {
+    mergedParams.scannerParams = {
+      ...(base.params.scannerParams || {}),
+      ...(ovP.scannerParams && typeof ovP.scannerParams === 'object' ? ovP.scannerParams : {})
+    };
+    mergedParams.brushParams = {
+      ...(base.params.brushParams || {}),
+      ...(ovP.brushParams && typeof ovP.brushParams === 'object' ? ovP.brushParams : {})
+    };
+    mergedParams.customColors = {
+      ...(base.params.customColors || {}),
+      ...(ovP.customColors && typeof ovP.customColors === 'object' ? ovP.customColors : {})
+    };
+    mergedParams.enabledStops = (Array.isArray(ovP.enabledStops) && ovP.enabledStops.length === 4 && ovP.enabledStops.some(Boolean))
+      ? ovP.enabledStops.map(Boolean)
+      : (base.params.enabledStops ? base.params.enabledStops.slice() : [true, true, true, true]);
+  }
+
+  return { ...base, ...ov, params: mergedParams };
 }
 
 export class LayerStack {
@@ -197,11 +219,11 @@ export class LayerStack {
 
   serialize() { return { selectedId: this.selectedId, layers: deepClone(this.layers) }; }
 
-  deserialize(data) {
+  deserialize(data, emit = true) {
     if (!data || !Array.isArray(data.layers) || data.layers.length === 0) return false;
     this.layers = data.layers.map(l => createLayer(l.type, l));
     this.selectedId = (data.selectedId && this.getById(data.selectedId)) ? data.selectedId : (this.layers[0]?.id || null);
-    bus.emit(EVENTS.LAYERS_CHANGED, { layers: this.layers, selectedId: this.selectedId });
+    if (emit) bus.emit(EVENTS.LAYERS_CHANGED, { layers: this.layers, selectedId: this.selectedId });
     return true;
   }
 

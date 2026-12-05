@@ -7,10 +7,10 @@ import { bus, EVENTS } from './core/events.js';
 import { registry } from './core/registry.js';
 import { saveStoredTracks, loadStoredTracks, clearStoredTracks, savePrefs, loadPrefs } from './core/persistence.js';
 import { gpxStore, parseGpxXml, buildFullTrack } from './core/gpx-store.js';
-import { layerStack, BLEND_MODES, LAYER_TYPE_META } from './core/layer-stack.js';
-import { stepSlitSimulation, updateBladeEdgeMask } from './core/slit-engine.js';
+import { layerStack, BLEND_MODES, LAYER_TYPE_META } from './core/layer-stack.js?v=2.4';
+import { stepSlitSimulation, updateBladeEdgeMask } from './core/slit-engine.js?v=2.4';
 import { getScannerMaxCursor } from './core/slit-geometry.js';
-import { Compositor, getExportDimensions } from './core/compositor.js';
+import { Compositor, getExportDimensions } from './core/compositor.js?v=2.4';
 import { buildSchemaControls } from './core/ui-builder.js';
 
 import { register as regImpasto } from './modules/brushes/impasto.js';
@@ -18,9 +18,9 @@ import { register as regStretch } from './modules/brushes/stretch.js';
 import { register as regToner } from './modules/brushes/toner.js';
 import { register as regMagnet } from './modules/brushes/magnet.js';
 import { register as regWetInk } from './modules/brushes/wet-ink.js';
-import { register as regIves } from './modules/brushes/ives-fragment.js';
-import { register as regRadialToner } from './modules/brushes/radial-toner.js';
-import { register as regAngledLinear } from './modules/scanners/angled-linear.js';
+import { register as regIves } from './modules/brushes/ives-fragment.js?v=2.4';
+import { register as regRadialToner } from './modules/brushes/radial-toner.js?v=2.4';
+import { register as regAngledLinear } from './modules/scanners/angled-linear.js?v=2.4';
 import { register as regNormalArc } from './modules/scanners/normal-arc.js';
 import { register as regTerrain, terrainLayerPlugin } from './modules/layers/terrain-layer.js';
 import { register as regBleed, bleedLayerPlugin } from './modules/layers/bleed-layer.js';
@@ -586,10 +586,16 @@ function renderLayerInspector() {
   else if (layer.type === 'footer') renderFooterInspector(layer);
 }
 
-function renderSlitInspector(layer) {
+function hydrateSlitParams(layer) {
+  if (!layer || layer.type !== 'slit') return;
   const p = layer.params;
-  if (!p.scannerParams) p.scannerParams = {};
-  if (!p.brushParams) p.brushParams = {};
+  p.brushParams = { ...registry.getDefaults('brushes', p.brushId), ...(p.brushParams || {}) };
+  p.scannerParams = { ...registry.getDefaults('scanners', p.scannerId), ...(p.scannerParams || {}) };
+}
+
+function renderSlitInspector(layer) {
+  hydrateSlitParams(layer);
+  const p = layer.params;
   const rebuildThis = () => rebuildSlitLayer(layer.id, { runSliceIfEnabled: true });
 
   const sec1 = document.createElement('div');
@@ -982,16 +988,69 @@ async function runExportPng() {
 }
 
 function saveProjectJsonV4() {
+  // Pred uložením doplníme všetky implicitné brushParams / scannerParams, aby záloha bola 100 % sebestačná
+  for (const lyr of layerStack.getAll()) {
+    if (lyr.type === 'slit') hydrateSlitParams(lyr);
+  }
   const payload = {
-    app: 'strbina-gpx', version: 4, savedAt: new Date().toISOString(),
-    project: { aspect: app.aspect, exportPreset: app.exportPreset, showReticle: compositor.showReticle, liveSlice: app.liveSlice },
-    gpx: gpxStore.serialize(), layerStack: layerStack.serialize()
+    app: 'strbina-gpx',
+    version: 4,
+    savedAt: new Date().toISOString(),
+    project: {
+      aspect: app.aspect,
+      exportPreset: app.exportPreset,
+      showReticle: compositor.showReticle,
+      liveSlice: app.liveSlice
+    },
+    gpx: gpxStore.serialize(),
+    layerStack: layerStack.serialize(),
+    renderState: compositor.getSlitRenderStates()
   };
   const url = URL.createObjectURL(new Blob([JSON.stringify(payload)], { type: 'application/json' }));
-  const a = document.createElement('a'); a.href = url; a.download = `strbina-v4-${slugify(gpxStore.getActive()?.name || 'projekt')}.json`;
-  document.body.appendChild(a); a.click(); a.remove();
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `strbina-v4-${slugify(gpxStore.getActive()?.name || 'projekt')}.json`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 3000);
-  showToast('Projektová záloha JSON v4 bola uložená.');
+  showToast('Projektová záloha JSON v4 bola uložená (vrátane nastavení všetkých vrstiev).');
+}
+
+/** Asynchrónne vyrenderuje jednu konkrétnu vrstvu Štrbina do zvoleného priebehu (0..1) */
+function renderSlitLayerToFraction(layer, targetFrac, isLiveSlice = false, onPct = null) {
+  return new Promise(async (resolve) => {
+    const entry = await compositor.initSlitLayer(layer.id, { forceReset: true });
+    if (!entry || !entry.sim) { resolve(); return; }
+
+    const sim = entry.sim;
+    const maxCursor = getScannerMaxCursor(sim, sim.scanner);
+    const targetCursor = clamp(targetFrac, 0, 1) * maxCursor;
+    if (targetCursor <= 0.01) {
+      compositor.syncSlitCanvases(entry);
+      resolve();
+      return;
+    }
+
+    const isUnidir = sim.cfg.scannerId === 'angled-linear' && sim.cfg.scannerParams?.directionMode === 'unidirectional';
+    const stepSize = isUnidir ? 4 : 2.5;
+    entry.isLiveSlice = !!isLiveSlice;
+
+    function chunk() {
+      const t0 = performance.now();
+      while (sim.cursor < targetCursor - 0.01 && !sim.isFinished && performance.now() - t0 < 24) {
+        stepSlitSimulation(sim, Math.min(stepSize, targetCursor - sim.cursor));
+      }
+      if (onPct) onPct(Math.round((sim.cursor / Math.max(1, targetCursor)) * 100));
+      if (sim.cursor < targetCursor - 0.01 && !sim.isFinished) {
+        requestAnimationFrame(chunk);
+      } else {
+        compositor.syncSlitCanvases(entry);
+        resolve();
+      }
+    }
+    requestAnimationFrame(chunk);
+  });
 }
 
 function handleJsonLoad(file) {
@@ -999,21 +1058,33 @@ function handleJsonLoad(file) {
   const reader = new FileReader();
   reader.onload = async () => {
     try {
+      app.isPlaying = false;
+      updatePlayButton();
       const data = JSON.parse(String(reader.result || '{}'));
+      let savedRenderState = null;
+
       if (data.version >= 4 && data.gpx && data.layerStack) {
         const tracks = (data.gpx.tracks || []).map(t => {
           const ft = buildFullTrack(t.rawPts, t.name, t.id);
-          ft.cropStartM = t.cropStartM ?? 0; ft.cropEndM = t.cropEndM ?? ft.totalRoundedM; ft.curveSmooth = t.curveSmooth ?? 25;
+          ft.cropStartM = t.cropStartM ?? 0;
+          ft.cropEndM = t.cropEndM ?? ft.totalRoundedM;
+          ft.curveSmooth = t.curveSmooth ?? 25;
           return ft;
         });
         if (tracks.length === 0) throw new Error('Záloha neobsahuje GPX trasy.');
         gpxStore.replaceAll(tracks, data.gpx.activeTrackId);
         if (data.gpx.transform) gpxStore.updateTransform(data.gpx.transform, false);
-        layerStack.deserialize(data.layerStack);
         if (data.project) {
-          app.aspect = data.project.aspect || 'b1-portrait'; app.exportPreset = data.project.exportPreset || 'b1-150';
-          compositor.showReticle = data.project.showReticle !== false; app.liveSlice = data.project.liveSlice !== false;
+          app.aspect = data.project.aspect || 'b1-portrait';
+          app.exportPreset = data.project.exportPreset || 'b1-150';
+          compositor.showReticle = data.project.showReticle !== false;
+          app.liveSlice = data.project.liveSlice !== false;
         }
+        layerStack.deserialize(data.layerStack, false);
+        for (const lyr of layerStack.getAll()) {
+          if (lyr.type === 'slit') hydrateSlitParams(lyr);
+        }
+        savedRenderState = (data.renderState && typeof data.renderState === 'object') ? data.renderState : null;
       } else if (data.track && Array.isArray(data.track.rawPts)) {
         const s = data.settings || {};
         const ft = buildFullTrack(data.track.rawPts, data.track.name || 'Obnovená trasa');
@@ -1028,19 +1099,74 @@ function handleJsonLoad(file) {
           trackOffsetX: clamp(Math.round(Number(s.trackOffsetX || 0)), -80, 80),
           trackOffsetY: clamp(Math.round(Number(s.trackOffsetY || 0)), -80, 80)
         }, false);
-        app.aspect = s.aspect || 'b1-portrait'; app.exportPreset = s.exportPreset || 'b1-150';
+        app.aspect = s.aspect || 'b1-portrait';
+        app.exportPreset = s.exportPreset || 'b1-150';
         compositor.showReticle = s.showReticle !== false;
         layerStack.migrateFromV3(s, data.bgImage, ft.id);
-      } else throw new Error('Neznámy formát JSON zálohy.');
+        for (const lyr of layerStack.getAll()) {
+          if (lyr.type === 'slit') hydrateSlitParams(lyr);
+        }
+      } else {
+        throw new Error('Neznámy formát JSON zálohy.');
+      }
 
-      el.aspectSelect.value = app.aspect; el.exportPresetSelect.value = app.exportPreset;
-      el.showReticle.checked = compositor.showReticle; el.liveSliceToggle.checked = app.liveSlice;
+      el.aspectSelect.value = app.aspect;
+      el.exportPresetSelect.value = app.exportPreset;
+      el.showReticle.checked = compositor.showReticle;
+      el.liveSliceToggle.checked = app.liveSlice;
       el.liveSliceLabel.classList.toggle('on', app.liveSlice);
+
       await persistTracksToIndexedDb();
-      syncTrackUi(); syncTransformUi(); renderLayerListUI(); renderLayerInspector(); updateExportInfoUI();
-      await rebuildAllLayers({ runSliceIfEnabled: true });
-      showToast(`Projekt obnovený (v${data.version || 3}).`);
-    } catch (err) { showToast(`Chyba JSON: ${err.message}`); }
+      syncTrackUi();
+      syncTransformUi();
+      renderLayerListUI();
+      renderLayerInspector();
+      updateExportInfoUI();
+
+      // Pripravíme všetky vrstvy a zrekonštruujeme vyrenderované štrbiny v poradí zdola nahor
+      ensureDisplayCanvasSize();
+      compositor.invalidateAll();
+      await compositor.ensureStaticCaches((msg) => { if (msg) el.hudStatus.textContent = msg; });
+
+      const slitLayers = layerStack.getAll().filter(l => l.type === 'slit');
+      const toRender = [];
+      for (const lyr of slitLayers) {
+        const rs = savedRenderState ? savedRenderState[lyr.id] : null;
+        if (rs && rs.wasRendered && rs.progress > 0.01) {
+          toRender.push({ layer: lyr, frac: rs.progress, isLive: !!rs.isLiveSlice });
+        } else if (!savedRenderState && lyr.visible) {
+          // Staršie v4/v3 zálohy bez renderState: ak je zapnutý Živý kúsok, vyrenderujeme náhľad
+          if (app.liveSlice) toRender.push({ layer: lyr, frac: app.liveSliceFrac, isLive: true });
+        }
+      }
+
+      if (toRender.length > 0) {
+        app.isInstantRendering = true;
+        el.renderOverlay.classList.remove('hidden');
+        el.btnCancelRender.classList.add('hidden');
+        for (let idx = 0; idx < toRender.length; idx++) {
+          const item = toRender[idx];
+          el.renderStatusText.textContent = `Obnovujem vrstvu ${item.layer.name} (${idx + 1}/${toRender.length})...`;
+          el.renderBarFill.style.width = `${Math.round((idx / toRender.length) * 100)}%`;
+          await renderSlitLayerToFraction(item.layer, item.frac, item.isLive, (p) => {
+            const totalPct = Math.round(((idx + p / 100) / toRender.length) * 100);
+            el.renderBarFill.style.width = `${totalPct}%`;
+          });
+        }
+        app.isInstantRendering = false;
+        el.renderOverlay.classList.add('hidden');
+      }
+
+      await compositor.ensureAllLayersReady();
+      compositor.composeToDisplay(displayCtx, true);
+      renderLayerListUI();
+      syncHudFromActiveSlit();
+      showToast(`Projekt obnovený (v${data.version || 3}) · ${layerStack.getAll().length} vrstiev.`);
+    } catch (err) {
+      app.isInstantRendering = false;
+      el.renderOverlay.classList.add('hidden');
+      showToast(`Chyba JSON: ${err.message}`);
+    }
   };
   reader.readAsText(file);
 }

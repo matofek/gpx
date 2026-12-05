@@ -245,7 +245,7 @@ export function getExportDimensions(aspectKey, exportPreset) {
 function runSlitInWorkerOrFallback(job, onProgress, isCancelled) {
   return new Promise((resolve, reject) => {
     let worker = null;
-    try { worker = new Worker(new URL('./export-worker.js', import.meta.url), { type: 'module' }); }
+    try { worker = new Worker(new URL('./export-worker.js?v=2.4', import.meta.url), { type: 'module' }); }
     catch (_err) { worker = null; }
 
     if (worker) {
@@ -402,6 +402,23 @@ export class Compositor {
     for (const id of this.imageLayerCache.keys()) if (!valid.has(id)) this.imageLayerCache.delete(id);
     for (const id of this.terrainCacheByLayer.keys()) if (!valid.has(id)) this.terrainCacheByLayer.delete(id);
     for (const id of this.bleedCache.keys()) if (!valid.has(id)) this.bleedCache.delete(id);
+  }
+
+  /** Vráti uložený stav renderu (progress) všetkých vrstiev Štrbina pre JSON zálohu v4 */
+  getSlitRenderStates() {
+    const out = {};
+    for (const layer of this.layerStack.getAll()) {
+      if (layer.type !== 'slit') continue;
+      const e = this.slitStore.get(layer.id);
+      if (e && e.hasRendered) {
+        out[layer.id] = {
+          progress: clamp(e.progress ?? 0, 0, 1),
+          wasRendered: true,
+          isLiveSlice: !!e.isLiveSlice
+        };
+      }
+    }
+    return out;
   }
 
   /** Vráti záznam štrbiny pre dané ID vrstvy */
