@@ -224,9 +224,17 @@ export function sweepBladeOnSim(sim, prevB, currB, normMetric, startCursor, endC
       const ix = px | 0, iy = py | 0;
       const pIdx = iy * W + ix, rIdx = pIdx * 4;
       const srcA = (drawRoute && routePixels) ? (routePixels[rIdx + 3] / 255) : 0;
-      const hasGpxWork = drawRoute && (bladeA[k] > 0.008 || srcA > 0 || (wet && paintA[pIdx] > 0.02));
-      const rawBgA = hasBgSmear ? (bgPixels[rIdx + 3] / 255) : 0;
-      const hasBgWork = hasBgSmear && (bgBladeA[k] > 0.008 || rawBgA > 0.02);
+      const hasWetPx = wet && (
+        paintA[pIdx] > 0.02 || paintA[pIdx + 1] > 0.02 ||
+        paintA[pIdx + W] > 0.02 || paintA[pIdx + W + 1] > 0.02
+      );
+      const hasGpxWork = drawRoute && (bladeA[k] > 0.008 || srcA > 0 || hasWetPx);
+      const bgRowOff = W * 4;
+      const hasBgPx = hasBgSmear && (
+        bgPixels[rIdx + 3] > 5 || bgPixels[rIdx + 7] > 5 ||
+        bgPixels[rIdx + bgRowOff + 3] > 5 || bgPixels[rIdx + bgRowOff + 7] > 5
+      );
+      const hasBgWork = hasBgSmear && (bgBladeA[k] > 0.008 || hasBgPx);
       if (!hasGpxWork && !hasBgWork) continue;
 
       const ds = Math.hypot(px - ox, py - oy);
@@ -240,9 +248,21 @@ export function sweepBladeOnSim(sim, prevB, currB, normMetric, startCursor, endC
 
       if (hasGpxWork) {
         const rR = routePixels[rIdx], rG = routePixels[rIdx + 1], rB = routePixels[rIdx + 2];
+        // Symetrické bilineárne vzorkovanie mokrého povrchu (identický efekt 90° pre všetky uhly 0°–359°)
         let wetR = 0, wetG = 0, wetB = 0, wetA = 0;
-        if (wet && paintA[pIdx] > 0.02) {
-          wetR = paintR[pIdx]; wetG = paintG[pIdx]; wetB = paintB[pIdx]; wetA = paintA[pIdx] * 0.55;
+        if (hasWetPx) {
+          const p00 = paintA[pIdx] * w00;
+          const p10 = paintA[pIdx + 1] * w10;
+          const p01 = paintA[pIdx + W] * w01;
+          const p11 = paintA[pIdx + W + 1] * w11;
+          const bilA = p00 + p10 + p01 + p11;
+          if (bilA > 0.02) {
+            const invBilA = 1 / bilA;
+            wetR = (paintR[pIdx] * p00 + paintR[pIdx + 1] * p10 + paintR[pIdx + W] * p01 + paintR[pIdx + W + 1] * p11) * invBilA;
+            wetG = (paintG[pIdx] * p00 + paintG[pIdx + 1] * p10 + paintG[pIdx + W] * p01 + paintG[pIdx + W + 1] * p11) * invBilA;
+            wetB = (paintB[pIdx] * p00 + paintB[pIdx + 1] * p10 + paintB[pIdx + W] * p01 + paintB[pIdx + W + 1] * p11) * invBilA;
+            wetA = bilA * 0.55;
+          }
         }
         let bA = bladeA[k] * retPow, bR = bladeR[k], bG = bladeG[k], bB = bladeB[k];
 
@@ -289,7 +309,19 @@ export function sweepBladeOnSim(sim, prevB, currB, normMetric, startCursor, endC
       }
 
       if (hasBgWork) {
-        const bgR = bgPixels[rIdx], bgG = bgPixels[rIdx + 1], bgB = bgPixels[rIdx + 2];
+        const j00 = rIdx, j10 = rIdx + 4, j01 = rIdx + bgRowOff, j11 = j01 + 4;
+        const ba00 = (bgPixels[j00 + 3] / 255) * w00;
+        const ba10 = (bgPixels[j10 + 3] / 255) * w10;
+        const ba01 = (bgPixels[j01 + 3] / 255) * w01;
+        const ba11 = (bgPixels[j11 + 3] / 255) * w11;
+        const rawBgA = ba00 + ba10 + ba01 + ba11;
+        let bgR = bgPixels[j00], bgG = bgPixels[j00 + 1], bgB = bgPixels[j00 + 2];
+        if (rawBgA > 0.002) {
+          const invBa = 1 / rawBgA;
+          bgR = (bgPixels[j00] * ba00 + bgPixels[j10] * ba10 + bgPixels[j01] * ba01 + bgPixels[j11] * ba11) * invBa;
+          bgG = (bgPixels[j00 + 1] * ba00 + bgPixels[j10 + 1] * ba10 + bgPixels[j01 + 1] * ba01 + bgPixels[j11 + 1] * ba11) * invBa;
+          bgB = (bgPixels[j00 + 2] * ba00 + bgPixels[j10 + 2] * ba10 + bgPixels[j01 + 2] * ba01 + bgPixels[j11 + 2] * ba11) * invBa;
+        }
         let bbA = bgBladeA[k] * retPow, bbR = bgBladeR[k], bbG = bgBladeG[k], bbB = bgBladeB[k];
         if (rawBgA > 0.02) {
           let pickBg;

@@ -1,5 +1,7 @@
 /* ==========================================================================
  * ŠTRBINA // GPX v2 — Skener: Univerzálna uhlová štrbina (0°–359°)
+ * Presná 1:1 hustota vzoriek pre všetky 4 kardinálne uhly (0°/90°/180°/270°)
+ * aj šikmé uhly v jednosmernom a obojsmernom režime
  * ========================================================================== */
 
 import { clamp, lerp, getPointMetricNorm } from '../../core/utils.js';
@@ -9,20 +11,45 @@ function getCanvasProjectionBounds(W, H, mx, my) {
   return { minS: Math.min(...corners), maxS: Math.max(...corners) };
 }
 
-function buildBladeLineAtProj(W, H, mx, my, s) {
+function buildBladeLineAtProj(W, H, mx, my, s, aNorm) {
+  // Presné zarovnanie koncov čepele na formát plátna pre všetky 4 kardinálne uhly
+  if (aNorm === 90) {
+    const y = clamp(s, 0, H - 1);
+    return { x0: 0, y0: y, x1: W - 1, y1: y };
+  }
+  if (aNorm === 270) {
+    const y = clamp(-s, 0, H - 1);
+    return { x0: 0, y0: y, x1: W - 1, y1: y };
+  }
+  if (aNorm === 0) {
+    const x = clamp(s, 0, W - 1);
+    return { x0: x, y0: 0, x1: x, y1: H - 1 };
+  }
+  if (aNorm === 180) {
+    const x = clamp(-s, 0, W - 1);
+    return { x0: x, y0: 0, x1: x, y1: H - 1 };
+  }
+
   const bx = -my, by = mx;
   const px = s * mx, py = s * my;
   const halfLen = Math.hypot(W, H) * 0.52;
   const tCenter = ((W - 1) * 0.5 - px) * bx + ((H - 1) * 0.5 - py) * by;
   const midX = px + tCenter * bx, midY = py + tCenter * by;
-  return { x0: midX - bx * halfLen, y0: midY - by * halfLen, x1: midX + bx * halfLen, y1: midY + by * halfLen };
+  return {
+    x0: midX - bx * halfLen,
+    y0: midY - by * halfLen,
+    x1: midX + bx * halfLen,
+    y1: midY + by * halfLen
+  };
 }
 
 function directionLabel(angleDeg, reversed, isUnidir) {
   const a = ((Math.round(angleDeg) % 360) + 360) % 360;
   if (isUnidir) return `→ PRIECHOD ${a}°`;
   if (a === 90) return reversed ? '↑ SPÄŤ NAHOR' : '↓ NADOL';
-  if (a === 0 || a === 180) return reversed ? '← SPÄŤ VĽAVO' : '→ VPRAVO';
+  if (a === 270) return reversed ? '↓ SPÄŤ NADOL' : '↑ NAHOR';
+  if (a === 0) return reversed ? '← SPÄŤ VĽAVO' : '→ VPRAVO';
+  if (a === 180) return reversed ? '→ SPÄŤ VPRAVO' : '← VĽAVO';
   return reversed ? `↺ SPÄŤ (${a}°)` : `↻ VPRED (${a}°)`;
 }
 
@@ -80,10 +107,15 @@ export const angledLinearScanner = {
         const d = Math.abs(pts[i].cx * mx + pts[i].cy * my - s);
         if (d < bestD) { bestD = d; bestPt = pts[i]; }
       }
-      const line = buildBladeLineAtProj(sim.W, sim.H, mx, my, s);
-      if (aNorm === 90) { line.x0 = 0; line.y0 = clamp(s, 0, sim.H - 1); line.x1 = sim.W - 1; line.y1 = line.y0; }
-      else if (aNorm === 0) { line.x0 = clamp(s, 0, sim.W - 1); line.y0 = 0; line.x1 = line.x0; line.y1 = sim.H - 1; }
-      return { ...line, projS: s, metric: getPointMetricNorm(bestPt, sim.cfg.modMetric), pt: bestPt, dirText: directionLabel(angleDeg, false, true), reversed: false };
+      const line = buildBladeLineAtProj(sim.W, sim.H, mx, my, s, aNorm);
+      return {
+        ...line,
+        projS: s,
+        metric: getPointMetricNorm(bestPt, sim.cfg.modMetric),
+        pt: bestPt,
+        dirText: directionLabel(angleDeg, false, true),
+        reversed: false
+      };
     }
 
     const nPts = pts.length, cClamped = clamp(cursor, 0, nPts - 1);
@@ -109,9 +141,7 @@ export const angledLinearScanner = {
       const ds = s - sim.prevBlade.projS;
       reversed = Math.abs(ds) > 0.05 ? (ds < 0) : sim.isReversed;
     }
-    const line = buildBladeLineAtProj(sim.W, sim.H, mx, my, s);
-    if (aNorm === 90) { line.x0 = 0; line.y0 = clamp(s, 0, sim.H - 1); line.x1 = sim.W - 1; line.y1 = line.y0; }
-    else if (aNorm === 0) { line.x0 = clamp(s, 0, sim.W - 1); line.y0 = 0; line.x1 = line.x0; line.y1 = sim.H - 1; }
+    const line = buildBladeLineAtProj(sim.W, sim.H, mx, my, s, aNorm);
     return { ...line, projS: s, metric, pt: a, dirText: directionLabel(angleDeg, reversed, false), reversed };
   }
 };
