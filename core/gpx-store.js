@@ -215,6 +215,20 @@ export function buildCroppedTrack(track) {
   }
   const curvSm = smoothArr(curvs, 4);
 
+  // Výpočet spomalenia Δv (brzdné zóny pred vracačkami)
+  const rawDecel = new Array(n).fill(0);
+  for (let i = 1; i < n; i++) {
+    const dv = pts[i - 1].speed - pts[i].speed; // kladná hodnota = brzdenie
+    const dd = Math.max(5, pts[i].distM - pts[i - 1].distM);
+    rawDecel[i] = Math.max(0, dv / (dd * 0.05));
+  }
+  const decelSm = smoothArr(rawDecel, 3);
+  let maxDecel = 0.001;
+  for (let i = 0; i < n; i++) {
+    pts[i].decel = decelSm[i];
+    if (decelSm[i] > maxDecel) maxDecel = decelSm[i];
+  }
+
   let minS = Infinity, maxS = -Infinity, minG = Infinity, maxG = -Infinity;
   let minE = Infinity, maxE = -Infinity, minH = Infinity, maxH = -Infinity, maxC = 0.001;
   for (let i = 0; i < n; i++) {
@@ -235,6 +249,7 @@ export function buildCroppedTrack(track) {
     p.nEle = clamp((p.eleSmooth - minE) / spanE, 0, 1);
     p.nHr = (p.hr !== null && isFinite(minH)) ? clamp((p.hr - minH) / spanH, 0, 1) : 0.5;
     p.nCurv = clamp(Math.sqrt(p.curv / maxC), 0, 1);
+    p.nDecel = clamp(Math.sqrt((p.decel || 0) / maxDecel), 0, 1);
   }
 
   track.activeCropped = {

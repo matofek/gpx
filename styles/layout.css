@@ -495,3 +495,36 @@ button.icon-btn { padding: 3px 6px; min-width: 24px; font-family: var(--font-mon
   .toolbar button { padding: 6px 8px; font-size: 11.5px; }
   .scrubber-wrap { display: none; }
 }
+
+
+/* PREPÍNAČ REŽIMU ŠTRBINA VS. ZORNÝ KUŽEĽ & TARGET PICKER */
+.mode-switch {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 5px;
+  padding: 4px;
+  background: rgba(0, 0, 0, 0.28);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  margin-bottom: 10px;
+}
+.mode-switch button {
+  padding: 6px 8px;
+  font-size: 11.5px;
+  font-weight: 600;
+  border-color: transparent;
+  background: transparent;
+  color: var(--text-muted);
+}
+.mode-switch button:hover {
+  color: var(--text-main);
+  background: var(--bg-elev);
+}
+.mode-switch button.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent-text);
+}
+.canvas-stage.picking-target {
+  cursor: crosshair !important;
+}

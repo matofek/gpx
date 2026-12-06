@@ -154,6 +154,7 @@ export function getPointMetricNorm(pt, metric) {
   if (!pt) return 0.5;
   switch (metric) {
     case 'speed': return pt.nSpeed ?? 0.5;
+    case 'decel': return pt.nDecel ?? 0;
     case 'grade': return pt.nGrade ?? 0.5;
     case 'hr': return pt.nHr ?? 0.5;
     case 'ele': return pt.nEle ?? 0.5;

@@ -14,6 +14,10 @@ import { createSlitSimulation, stepSlitSimulation } from './slit-engine.js';
 import { getScannerMaxCursor } from './slit-geometry.js';
 import { renderTerrainLayerToCanvas } from '../modules/layers/terrain-layer.js';
 import { renderBleedLayerToCanvas } from '../modules/layers/bleed-layer.js';
+import {
+  renderGazeLayerToCanvas, renderGazeLayerAsync,
+  drawGazeTargetReticle, resolveGazeTarget
+} from '../modules/layers/gaze-layer.js?v=2.5';
 
 const imageCache = new Map();
 
@@ -192,8 +196,12 @@ export function drawFooterLayer(ctx, W, H, track, transform, primarySlit, layer,
   ctx.fillText(titleText, padX, footerY);
 
   const sp = primarySlit?.params || {};
+  const isGaze = sp.slitMode === 'gaze';
   const brush = registry.getBrush(sp.brushId) || { name: 'ŠPACHTĽA' };
-  const angleTxt = sp.scannerId === 'angled-linear' ? `${sp.scannerParams?.angleDeg ?? 90}°` : 'NORMÁLA';
+  const angleTxt = isGaze
+    ? `${sp.gazeParams?.minAngle ?? 6}°–${sp.gazeParams?.maxAngle ?? 72}°`
+    : (sp.scannerId === 'angled-linear' ? `${sp.scannerParams?.angleDeg ?? 90}°` : 'NORMÁLA');
+  const modeTitle = isGaze ? 'ZORNÝ KUŽEĽ' : brush.name.toUpperCase();
   const metaFont = Math.round(10.5 * unit);
 
   ctx.fillStyle = inkSub;
@@ -206,7 +214,7 @@ export function drawFooterLayer(ctx, W, H, track, transform, primarySlit, layer,
   ctx.textAlign = 'right';
   ctx.fillStyle = inkMain;
   ctx.font = `600 ${Math.round(11.5 * unit)}px "JetBrains Mono", monospace`;
-  ctx.fillText(`ŠTRBINA // ${brush.name.toUpperCase()} · ${angleTxt}`, W - padX, footerY + 2 * unit);
+  ctx.fillText(`ŠTRBINA // ${modeTitle} · ${angleTxt}`, W - padX, footerY + 2 * unit);
 
   if (layer.params?.showStats !== false) {
     ctx.fillStyle = inkSub;
@@ -245,7 +253,7 @@ export function getExportDimensions(aspectKey, exportPreset) {
 function runSlitInWorkerOrFallback(job, onProgress, isCancelled) {
   return new Promise((resolve, reject) => {
     let worker = null;
-    try { worker = new Worker(new URL('./export-worker.js?v=2.4.1', import.meta.url), { type: 'module' }); }
+    try { worker = new Worker(new URL('./export-worker.js?v=2.5', import.meta.url), { type: 'module' }); }
     catch (_err) { worker = null; }
 
     if (worker) {
@@ -351,6 +359,7 @@ export class Compositor {
     this.bleedCache = new Map();
     this.lastTerrainSolar = null;
     this.showReticle = true;
+    this.isPickingGazeTarget = false;
   }
 
   /** Stabilný spodný okraj podľa existencie pätky (vypnutie oka neposunie vektor voči maľbe) */
@@ -445,8 +454,31 @@ export class Compositor {
       return out;
     };
 
-    const s = src.sim;
     const dstLayer = this.layerStack.getById(dstId);
+    if (src.isGaze) {
+      this.slitStore.set(dstId, {
+        layerId: dstId,
+        isGaze: true,
+        sim: null,
+        points: src.points,
+        underlayCanvas: cloneCanvas(src.underlayCanvas),
+        routeCanvas: cloneCanvas(src.routeCanvas),
+        paintCanvas: cloneCanvas(src.paintCanvas),
+        paintImgData: null,
+        bgCanvas: null,
+        bgImgData: null,
+        target: src.target ? { ...src.target } : null,
+        lastPoint: src.lastPoint || null,
+        hasUnderlayCapture: false,
+        hasRendered: src.hasRendered,
+        isLiveSlice: src.isLiveSlice,
+        progress: src.progress,
+        isFinished: src.isFinished
+      });
+      return;
+    }
+
+    const s = src.sim;
     const clonedSim = {
       ...s,
       cfg: dstLayer ? dstLayer.params : s.cfg,
@@ -635,8 +667,83 @@ export class Compositor {
     return new Uint8ClampedArray(ctx.getImageData(0, 0, this.W, this.H).data);
   }
 
+  /** Zachytí vizuálny podklad pod vrstvou ako plátno pre Slit-Wedge rezanie v Zornom kuželi */
+  _captureUnderlayCanvasForGaze(layerId) {
+    const layers = this.layerStack.getAll();
+    const idx = layers.findIndex(l => l.id === layerId);
+    if (idx <= 0) return null;
+
+    let hasVisibleUnder = false;
+    for (let i = 0; i < idx; i++) {
+      const l = layers[i];
+      if (!l.visible) continue;
+      if ((l.type === 'image' && this.imageLayerCache.has(l.id)) ||
+          (l.type === 'terrain' && this.terrainCacheByLayer.has(l.id)) ||
+          (l.type === 'bleed' && this.bleedCache.has(l.id)) ||
+          (l.type === 'slit' && this.slitStore.get(l.id)?.hasRendered)) {
+        hasVisibleUnder = true;
+        break;
+      }
+    }
+    if (!hasVisibleUnder) return null;
+
+    const cvs = document.createElement('canvas');
+    cvs.width = this.W; cvs.height = this.H;
+    const ctx = cvs.getContext('2d');
+    for (let i = 0; i < idx; i++) {
+      const l = layers[i];
+      if (!l.visible) continue;
+      const op = clamp((l.opacity ?? 100) / 100, 0, 1);
+      const blend = l.blendMode || 'source-over';
+      if (l.type === 'paper') {
+        const c = this.paperCache.get(l.id)?.canvas;
+        if (c) { ctx.save(); ctx.globalAlpha = op; ctx.globalCompositeOperation = blend; ctx.drawImage(c, 0, 0); ctx.restore(); }
+      } else if (l.type === 'image') {
+        const c = this.imageLayerCache.get(l.id)?.canvas;
+        if (c) { ctx.save(); ctx.globalAlpha = op; ctx.globalCompositeOperation = blend; ctx.drawImage(c, 0, 0); ctx.restore(); }
+      } else if (l.type === 'terrain') {
+        const c = this.terrainCacheByLayer.get(l.id)?.canvas;
+        if (c) { ctx.save(); ctx.globalAlpha = op; ctx.globalCompositeOperation = blend; ctx.drawImage(c, 0, 0, this.W, this.H); ctx.restore(); }
+      } else if (l.type === 'bleed') {
+        const c = this.bleedCache.get(l.id)?.canvas;
+        if (c) { ctx.save(); ctx.globalAlpha = op; ctx.globalCompositeOperation = blend; ctx.drawImage(c, 0, 0, this.W, this.H); ctx.restore(); }
+      } else if (l.type === 'slit') {
+        const e = this.slitStore.get(l.id);
+        if (e && e.hasRendered) {
+          if (l.params.affectUnderlay !== false && e.bgCanvas) {
+            ctx.save(); ctx.globalAlpha = op; ctx.drawImage(e.bgCanvas, 0, 0); ctx.restore();
+          }
+          if (e.paintCanvas) {
+            ctx.save(); ctx.globalAlpha = op; ctx.globalCompositeOperation = blend; ctx.drawImage(e.paintCanvas, 0, 0); ctx.restore();
+          }
+        }
+      }
+    }
+    return cvs;
+  }
+
+  /** Prekreslí existujúci záznam Zorného kužeľa do zadaného priebehu `progressFrac` (0..1) */
+  renderGazeEntry(entry, progressFrac = 1.0, isLiveSlice = false) {
+    if (!entry || !entry.isGaze) return;
+    const layer = this.layerStack.getById(entry.layerId);
+    if (!layer) return;
+    const frac = clamp(progressFrac, 0, 1);
+    const res = renderGazeLayerToCanvas(layer, entry.points, this.W, this.H, this.scaleF, {
+      progressFrac: frac,
+      underlayCanvas: entry.underlayCanvas,
+      reuseCanvas: entry.paintCanvas
+    });
+    entry.paintCanvas = res.canvas;
+    entry.target = res.target;
+    entry.lastPoint = res.lastPoint;
+    entry.progress = frac;
+    entry.hasRendered = frac > 0.001;
+    entry.isFinished = frac >= 0.999;
+    entry.isLiveSlice = !!isLiveSlice;
+  }
+
   /**
-   * Inicializuje alebo resetuje simuláciu pre JEDNU konkrétnu vrstvu Štrbina.
+   * Inicializuje alebo resetuje simuláciu pre JEDNU konkrétnu vrstvu Štrbina / Zorný kužeľ.
    * Ostatné vrstvy Štrbina zostávajú 100 % zachované vo svojej pamäti!
    */
   async initSlitLayer(layerId, { forceReset = false, onStatus = null } = {}) {
@@ -644,9 +751,44 @@ export class Compositor {
     const layer = this.layerStack.getById(layerId);
     if (!layer || layer.type !== 'slit') return null;
 
+    const wantGaze = layer.params?.slitMode === 'gaze';
     const existing = this.slitStore.get(layerId);
-    if (existing && !forceReset && existing.sim.W === this.W && existing.sim.H === this.H) {
-      return existing;
+    if (existing && !forceReset && !!existing.isGaze === wantGaze) {
+      const ew = existing.isGaze ? (existing.paintCanvas?.width || this.W) : existing.sim.W;
+      const eh = existing.isGaze ? (existing.paintCanvas?.height || this.H) : existing.sim.H;
+      if (ew === this.W && eh === this.H) return existing;
+    }
+
+    if (wantGaze) {
+      const showFooter = this.hasFooterMargin();
+      const track = this.gpxStore.getById(layer.params?.trackId);
+      const { points } = this.gpxStore.project(track?.id, this.W, this.H, showFooter);
+      const target = resolveGazeTarget(points, this.W, this.H, layer.params?.gazeParams);
+      const underlayCanvas = (layer.params?.gazeParams?.textureMode === 'slit-wedge')
+        ? this._captureUnderlayCanvasForGaze(layerId)
+        : null;
+
+      const entry = {
+        layerId,
+        isGaze: true,
+        sim: null,
+        points,
+        underlayCanvas,
+        routeCanvas: null,
+        paintCanvas: null,
+        paintImgData: null,
+        bgCanvas: null,
+        bgImgData: null,
+        target,
+        lastPoint: points?.[0] || null,
+        hasUnderlayCapture: false,
+        hasRendered: false,
+        isLiveSlice: false,
+        progress: 0,
+        isFinished: false
+      };
+      this.slitStore.set(layerId, entry);
+      return entry;
     }
 
     const showFooter = this.hasFooterMargin();
@@ -772,14 +914,7 @@ export class Compositor {
           targetCtx.drawImage(c, 0, 0, W, H);
           targetCtx.restore();
         }
-      } else if (layer.type === 'bleed') {
-        if (onProgress) onProgress(Math.max(6, Math.round((slitDone / Math.max(1, slitLayers.length)) * 90)), `Rozpitie: ${layer.name}...`);
-        const track = this.gpxStore.getById(layer.params?.trackId);
-        const { points } = this.gpxStore.project(track?.id, simW, simH, showFooter);
-        const bCvs = renderBleedLayerToCanvas(layer, points, simW, simH, scaleF, true);
-        simCtx.save(); simCtx.globalAlpha = op; simCtx.globalCompositeOperation = blend; simCtx.drawImage(bCvs, 0, 0); simCtx.restore();
-        nonPaperCtx.save(); nonPaperCtx.globalAlpha = op; nonPaperCtx.globalCompositeOperation = blend; nonPaperCtx.drawImage(bCvs, 0, 0); nonPaperCtx.restore();
-        hasNonPaperUnderlay = true;
+
       } else if (layer.type === 'slit') {
         const entry = this.slitStore.get(layer.id);
         if (!entry) continue;
@@ -804,7 +939,7 @@ export class Compositor {
           targetCtx.restore();
         }
 
-        if (layer.params.drawRoute !== false && entry.paintCanvas) {
+        if ((entry.isGaze || layer.params.drawRoute !== false) && entry.paintCanvas) {
           targetCtx.save();
           targetCtx.globalAlpha = op * underSmearedFactor;
           targetCtx.globalCompositeOperation = blend;
@@ -821,10 +956,14 @@ export class Compositor {
       }
     }
 
-    // Živá línia štrbiny (len pre aktívnu viditeľnú štrbinu v náhľade)
-    if (includeReticle && this.showReticle && primarySlit && primarySlit.visible) {
+    // Živá línia štrbiny alebo zameriavač cieľa T pre Zorný kužeľ (len v náhľade)
+    if (includeReticle && primarySlit && primarySlit.visible) {
       const entry = this.slitStore.get(primarySlit.id);
-      if (entry?.sim) {
+      if (entry?.isGaze && (this.showReticle || this.isPickingGazeTarget)) {
+        const tgt = entry.target || resolveGazeTarget(entry.points, W, H, primarySlit.params?.gazeParams);
+        const activePt = (!entry.isFinished && entry.hasRendered) ? entry.lastPoint : null;
+        drawGazeTargetReticle(targetCtx, W, H, tgt, this.isPickingGazeTarget, activePt);
+      } else if (this.showReticle && entry?.sim) {
         drawReticle(targetCtx, W, H, entry.sim.prevBlade, entry.sim.isReversed, entry.sim.isFinished);
       }
     }
@@ -872,7 +1011,11 @@ export class Compositor {
     for (const layer of layers) {
       if (!layer.visible) continue;
       if (isCancelled && isCancelled()) throw new Error('CANCELLED');
-      if (deferSharpTop && (layer.type === 'vector' || layer.type === 'footer')) {
+      const isTopSharpGaze = deferSharpTop && layer.type === 'slit' && layer.params?.slitMode === 'gaze' &&
+        layer.params?.gazeParams?.textureMode !== 'slit-wedge' &&
+        layer.params?.gazeParams?.textureMode !== 'toner-grain' &&
+        !layers.slice(layers.indexOf(layer) + 1).some(l => l.visible && l.type === 'slit');
+      if ((deferSharpTop && (layer.type === 'vector' || layer.type === 'footer')) || isTopSharpGaze) {
         deferredTop.push(layer);
         continue;
       }
@@ -900,6 +1043,39 @@ export class Compositor {
         const res = await renderTerrainLayerToCanvas(layer, track, geo, simW, simH, scaleF, true);
         simCtx.save(); simCtx.globalAlpha = op; simCtx.globalCompositeOperation = blend; simCtx.drawImage(res.canvas, 0, 0); simCtx.restore();
         nonPaperCtx.save(); nonPaperCtx.globalAlpha = op; nonPaperCtx.globalCompositeOperation = blend; nonPaperCtx.drawImage(res.canvas, 0, 0); nonPaperCtx.restore();
+        hasNonPaperUnderlay = true;
+      } else if (layer.type === 'bleed') {
+        if (onProgress) onProgress(Math.max(6, Math.round((slitDone / Math.max(1, slitLayers.length)) * 90)), `Rozpitie: ${layer.name}...`);
+        const track = this.gpxStore.getById(layer.params?.trackId);
+        const { points } = this.gpxStore.project(track?.id, simW, simH, showFooter);
+        const bCvs = renderBleedLayerToCanvas(layer, points, simW, simH, scaleF, true);
+        simCtx.save(); simCtx.globalAlpha = op; simCtx.globalCompositeOperation = blend; simCtx.drawImage(bCvs, 0, 0); simCtx.restore();
+        nonPaperCtx.save(); nonPaperCtx.globalAlpha = op; nonPaperCtx.globalCompositeOperation = blend; nonPaperCtx.drawImage(bCvs, 0, 0); nonPaperCtx.restore();
+        hasNonPaperUnderlay = true;
+      } else if (layer.type === 'slit' && layer.params?.slitMode === 'gaze') {
+        // Zorný kužeľ: ak ide o čistý vektor/šrafovanie pri 200/300 DPI a nad ním nie je ďalšia štrbina,
+        // môžeme ho vykresliť natívne v plnom rozlíšení B1 (outW × outH) pre ostré hairlines!
+        const previewEntry = this.slitStore.get(layer.id);
+        const targetFrac = (previewEntry && !previewEntry.isLiveSlice && previewEntry.progress > 0.01)
+          ? previewEntry.progress
+          : 1.0;
+        const track = this.gpxStore.getById(layer.params?.trackId);
+        const { points } = this.gpxStore.project(track?.id, simW, simH, showFooter);
+        const needUnderlay = layer.params?.gazeParams?.textureMode === 'slit-wedge' && hasNonPaperUnderlay;
+        const gCvs = await renderGazeLayerAsync(layer, points, simW, simH, scaleF, {
+          progressFrac: targetFrac,
+          underlayCanvas: needUnderlay ? simCanvas : null,
+          onProgress: (pct) => {
+            if (onProgress) {
+              const totalPct = Math.round(((slitDone + pct / 100) / Math.max(1, slitLayers.length)) * 94);
+              onProgress(totalPct, `Zorný kužeľ B1 (${dim.outW}×${dim.outH}) · ${totalPct}%`);
+            }
+          },
+          isCancelled
+        });
+        slitDone += 1;
+        simCtx.save(); simCtx.globalAlpha = op; simCtx.globalCompositeOperation = blend; simCtx.drawImage(gCvs, 0, 0); simCtx.restore();
+        nonPaperCtx.save(); nonPaperCtx.globalAlpha = op; nonPaperCtx.globalCompositeOperation = blend; nonPaperCtx.drawImage(gCvs, 0, 0); nonPaperCtx.restore();
         hasNonPaperUnderlay = true;
       } else if (layer.type === 'slit') {
         const track = this.gpxStore.getById(layer.params?.trackId);
@@ -966,9 +1142,24 @@ export class Compositor {
       fctx.drawImage(simCanvas, 0, 0, dim.outW, dim.outH);
 
       const primarySlit = this.layerStack.getPrimarySlitLayer();
+      const outScaleF = Math.min(dim.outW, dim.outH) / Math.min(asp.w, asp.h);
       for (const layer of deferredTop) {
         const track = this.gpxStore.getById(layer.params?.trackId);
-        if (layer.type === 'vector') {
+        if (layer.type === 'slit' && layer.params?.slitMode === 'gaze') {
+          const previewEntry = this.slitStore.get(layer.id);
+          const targetFrac = (previewEntry && !previewEntry.isLiveSlice && previewEntry.progress > 0.01) ? previewEntry.progress : 1.0;
+          const { points } = this.gpxStore.project(track?.id, dim.outW, dim.outH, showFooter);
+          const gCvs = await renderGazeLayerAsync(layer, points, dim.outW, dim.outH, outScaleF, {
+            progressFrac: targetFrac,
+            onProgress: (pct) => { if (onProgress) onProgress(95 + Math.round(pct * 0.04), `Zorný kužeľ ${dim.dpi} DPI · ${pct}%`); },
+            isCancelled
+          });
+          fctx.save();
+          fctx.globalAlpha = clamp((layer.opacity ?? 100) / 100, 0, 1);
+          fctx.globalCompositeOperation = layer.blendMode || 'source-over';
+          fctx.drawImage(gCvs, 0, 0);
+          fctx.restore();
+        } else if (layer.type === 'vector') {
           drawVectorLayer(fctx, dim.outW, dim.outH, this.gpxStore.project(track?.id, dim.outW, dim.outH, showFooter).points, layer, darkBg);
         } else if (layer.type === 'footer') {
           drawFooterLayer(fctx, dim.outW, dim.outH, track, this.gpxStore.transform, primarySlit, layer, darkBg);

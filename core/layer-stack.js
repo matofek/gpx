@@ -4,11 +4,13 @@
 
 import { bus, EVENTS } from './events.js';
 import { createId, deepClone, DEFAULT_PALETTES, rgbToHex } from './utils.js';
+import { getDefaultGazeParams } from '../modules/layers/gaze-layer.js?v=2.5';
 
 export const BLEND_MODES = [
   { value: 'source-over', label: 'Normálny (source-over)' },
   { value: 'multiply',    label: 'Násobenie (multiply)' },
   { value: 'screen',      label: 'Závoj (screen)' },
+  { value: 'lighter',     label: 'Aditívne svetlo (lighter)' },
   { value: 'overlay',     label: 'Prekrytie (overlay)' },
   { value: 'lighten',     label: 'Zosvetliť (lighten)' },
   { value: 'difference',  label: 'Rozdiel (difference)' }
@@ -75,6 +77,7 @@ export function createLayer(type, overrides = {}) {
     };
   } else if (type === 'slit') {
     base.params = {
+      slitMode: 'slit', gazeParams: getDefaultGazeParams(),
       trackId: null, drawRoute: true, affectUnderlay: true,
       brushId: 'impasto', brushParams: {},
       scannerId: 'angled-linear',
@@ -105,6 +108,10 @@ export function createLayer(type, overrides = {}) {
     mergedParams.brushParams = {
       ...(base.params.brushParams || {}),
       ...(ovP.brushParams && typeof ovP.brushParams === 'object' ? ovP.brushParams : {})
+    };
+    mergedParams.gazeParams = {
+      ...(base.params.gazeParams || {}),
+      ...(ovP.gazeParams && typeof ovP.gazeParams === 'object' ? ovP.gazeParams : {})
     };
     mergedParams.customColors = {
       ...(base.params.customColors || {}),
