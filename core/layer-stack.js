@@ -3,8 +3,8 @@
  * ========================================================================== */
 
 import { bus, EVENTS } from './events.js';
-import { createId, deepClone, DEFAULT_PALETTES, rgbToHex } from './utils.js?v=2.8';
-import { getDefaultGazeParams } from '../modules/layers/gaze-layer.js?v=2.8';
+import { createId, deepClone, DEFAULT_PALETTES, rgbToHex } from './utils.js?v=2.9';
+import { getDefaultGazeParams } from '../modules/layers/gaze-layer.js?v=2.9';
 
 export const BLEND_MODES = [
   { value: 'source-over', label: 'Normálny (source-over)' },
@@ -59,19 +59,21 @@ export function createLayer(type, overrides = {}) {
       trackId: null,
       powderColor: '#eaf4f8',
       ejectaColor: '#7dd3fc',
-      ejectaTint: 28,
-      reliefLift: 52,
+      ejectaTint: 30,
+      reliefLift: 62,
+      reliefSharpness: 2.2,
       lightAngle: 315,
       density: 68,
       grainSize: 1.0,
       clumping: 32,
-      disturbRadius: 135,
-      ejectaForce: 76,
-      swirlStrength: 72,
-      ejectaMode: 'gpx-dynamic',
+      speedContrast: 72,
+      driftStrength: 82,
+      ejectaForce: 80,
+      disturbRadius: 110,
+      swirlStrength: 48,
+      ejectaMode: 'drift-jets',
       windAngle: 55,
-      modDepth: 70,
-      furrowDepth: 45
+      furrowDepth: 68
     };
   } else if (type === 'bleed') {
     base.params = {

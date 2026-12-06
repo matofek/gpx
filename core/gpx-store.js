@@ -3,7 +3,7 @@
  * ========================================================================== */
 
 import { bus, EVENTS } from './events.js';
-import { clamp, lerp, smoothArr, haversineM, wrapAngleDiff, createId } from './utils.js?v=2.8';
+import { clamp, lerp, smoothArr, haversineM, wrapAngleDiff, createId } from './utils.js?v=2.9';
 
 export function buildFullTrack(rawPts, name, id = null) {
   if (!rawPts || rawPts.length < 2) throw new Error('Trasa musí obsahovať aspoň 2 GPS body.');
