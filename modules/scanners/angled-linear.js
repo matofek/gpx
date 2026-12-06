@@ -4,7 +4,7 @@
  * aj šikmé uhly v jednosmernom a obojsmernom režime
  * ========================================================================== */
 
-import { clamp, lerp, getPointMetricNorm } from '../../core/utils.js?v=2.7';
+import { clamp, lerp, getPointMetricNorm } from '../../core/utils.js?v=2.8';
 
 function getCanvasProjectionBounds(W, H, mx, my) {
   const corners = [0, (W - 1) * mx, (H - 1) * my, (W - 1) * mx + (H - 1) * my];

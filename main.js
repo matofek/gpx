@@ -2,15 +2,15 @@
  * ŠTRBINA // GPX v2 — Hlavný modul aplikácie (Zero-Build ES Moduly)
  * ========================================================================== */
 
-import { ASPECTS, DEFAULT_PALETTES, clamp, lerp, rgbToHex, debounce, slugify } from './core/utils.js?v=2.7';
+import { ASPECTS, DEFAULT_PALETTES, clamp, lerp, rgbToHex, debounce, slugify } from './core/utils.js?v=2.8';
 import { bus, EVENTS } from './core/events.js';
 import { registry } from './core/registry.js';
 import { saveStoredTracks, loadStoredTracks, clearStoredTracks, savePrefs, loadPrefs } from './core/persistence.js';
-import { gpxStore, parseGpxXml, buildFullTrack } from './core/gpx-store.js?v=2.7';
-import { layerStack, BLEND_MODES, LAYER_TYPE_META } from './core/layer-stack.js?v=2.7';
-import { stepSlitSimulation, updateBladeEdgeMask } from './core/slit-engine.js?v=2.7';
+import { gpxStore, parseGpxXml, buildFullTrack } from './core/gpx-store.js?v=2.8';
+import { layerStack, BLEND_MODES, LAYER_TYPE_META } from './core/layer-stack.js?v=2.8';
+import { stepSlitSimulation, updateBladeEdgeMask } from './core/slit-engine.js?v=2.8';
 import { getScannerMaxCursor } from './core/slit-geometry.js';
-import { Compositor, getExportDimensions } from './core/compositor.js?v=2.7';
+import { Compositor, getExportDimensions } from './core/compositor.js?v=2.8';
 import { buildSchemaControls } from './core/ui-builder.js';
 
 import { register as regImpasto } from './modules/brushes/impasto.js';
@@ -18,17 +18,17 @@ import { register as regStretch } from './modules/brushes/stretch.js';
 import { register as regToner } from './modules/brushes/toner.js';
 import { register as regMagnet } from './modules/brushes/magnet.js';
 import { register as regWetInk } from './modules/brushes/wet-ink.js';
-import { register as regIves } from './modules/brushes/ives-fragment.js?v=2.7';
-import { register as regRadialToner } from './modules/brushes/radial-toner.js?v=2.7';
-import { register as regAngledLinear } from './modules/scanners/angled-linear.js?v=2.7';
+import { register as regIves } from './modules/brushes/ives-fragment.js?v=2.8';
+import { register as regRadialToner } from './modules/brushes/radial-toner.js?v=2.8';
+import { register as regAngledLinear } from './modules/scanners/angled-linear.js?v=2.8';
 import { register as regNormalArc } from './modules/scanners/normal-arc.js';
 import { register as regTerrain, terrainLayerPlugin } from './modules/layers/terrain-layer.js';
 import { register as regBleed, bleedLayerPlugin } from './modules/layers/bleed-layer.js';
-import { register as regPowder, powderLayerPlugin } from './modules/layers/powder-layer.js?v=2.7';
+import { register as regPowder, powderLayerPlugin } from './modules/layers/powder-layer.js?v=2.8';
 import {
   register as regGaze, getDefaultGazeParams, computeGazeAngleDeg,
   resolveGazeTarget, canvasPointToTargetOffset
-} from './modules/layers/gaze-layer.js?v=2.7';
+} from './modules/layers/gaze-layer.js?v=2.8';
 
 regImpasto(registry); regStretch(registry); regToner(registry);
 regMagnet(registry); regWetInk(registry);
@@ -1165,7 +1165,7 @@ function renderPowderInspector(layer) {
   const statusTxt = meta
     ? (meta.isFallback
       ? `Offline syntetický terén · ${meta.particleCount || 0} častíc`
-      : `AWS DEM (${meta.tileCount} dlaždíc) · ${meta.particleCount || 0} vyvrhnutých častíc`)
+      : `AWS DEM (${meta.tileCount} dlaždíc) · ${Math.round((meta.particleCount || 0) / 1000)} tis. častíc`)
     : 'Sypký prach/cukor na GPS teréne + brázda a balistika GPX';
 
   sec.innerHTML = `
@@ -1715,7 +1715,7 @@ function bindEvents() {
     }
     const extraParams = { trackId: gpxStore.getActive()?.id || null };
     if (type === 'powder') {
-      extraParams.powderColor = compositor.isDarkPaper() ? '#f3efe6' : '#18181b';
+      extraParams.powderColor = compositor.isDarkPaper() ? '#eaf4f8' : '#18181b';
     }
     const added = layerStack.add(type, { params: extraParams });
     if (type === 'slit') {
