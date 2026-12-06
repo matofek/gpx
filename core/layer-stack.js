@@ -3,8 +3,8 @@
  * ========================================================================== */
 
 import { bus, EVENTS } from './events.js';
-import { createId, deepClone, DEFAULT_PALETTES, rgbToHex } from './utils.js?v=2.6';
-import { getDefaultGazeParams } from '../modules/layers/gaze-layer.js?v=2.6';
+import { createId, deepClone, DEFAULT_PALETTES, rgbToHex } from './utils.js?v=2.7';
+import { getDefaultGazeParams } from '../modules/layers/gaze-layer.js?v=2.7';
 
 export const BLEND_MODES = [
   { value: 'source-over', label: 'Normálny (source-over)' },
@@ -20,6 +20,7 @@ export const LAYER_TYPE_META = {
   paper:   { label: 'Papier / Pozadie',  tag: 'PAP', defaultName: 'Papier & zrno' },
   image:   { label: 'Podkladové PNG',    tag: 'IMG', defaultName: 'Podkladové PNG' },
   terrain: { label: 'GPS Reliéf (DEM)',  tag: 'DEM', defaultName: 'GPS Reliéf' },
+  powder:  { label: 'Prach & Reliéf (DEM)', tag: 'PRH', defaultName: 'Prach & Reliéf' },
   bleed:   { label: 'Rozpitie (Voda & Akryl)', tag: 'VOD', defaultName: 'Rozpitie GPX' },
   slit:    { label: 'Štrbina (GPX)',     tag: 'ŠTR', defaultName: 'Štrbina GPX' },
   vector:  { label: 'Vektorová stopa',   tag: 'VEK', defaultName: 'Vektorová stopa' },
@@ -52,6 +53,27 @@ export function createLayer(type, overrides = {}) {
       tintDark: '#1b1e24', tintLight: '#f3efe6',
       contourInterval: 25, contourMajorEvery: 5, contourColor: '#18181b', contourOpacity: 65,
       ditherMode: 'none', ditherScale: 1.0, ditherLevels: 3
+    };
+  } else if (type === 'powder') {
+    base.params = {
+      trackId: null,
+      powderColor: '#f3efe6',
+      ejectaColor: '#f97316',
+      ejectaTint: 18,
+      density: 58,
+      grainSize: 1.0,
+      clumping: 38,
+      slopeShedding: 68,
+      windAngle: 315,
+      windStrength: 52,
+      furrowWidth: 14,
+      furrowDepth: 92,
+      bermStrength: 65,
+      swirlStrength: 58,
+      ejectaForce: 68,
+      ejectaAmount: 72,
+      ejectaBalance: 45,
+      terrainGravity: 62
     };
   } else if (type === 'bleed') {
     base.params = {

@@ -8,16 +8,17 @@
 import {
   ASPECTS, DEFAULT_PALETTES, clamp, hexToRgb, isDarkColor,
   sampleColorStops, getPointMetricNorm, fastNoise, slugify
-} from './utils.js?v=2.6';
+} from './utils.js?v=2.7';
 import { registry } from './registry.js';
-import { createSlitSimulation, stepSlitSimulation } from './slit-engine.js?v=2.6';
+import { createSlitSimulation, stepSlitSimulation } from './slit-engine.js?v=2.7';
 import { getScannerMaxCursor } from './slit-geometry.js';
 import { renderTerrainLayerToCanvas } from '../modules/layers/terrain-layer.js';
 import { renderBleedLayerToCanvas } from '../modules/layers/bleed-layer.js';
+import { renderPowderLayerToCanvas, renderPowderLayerAsync } from '../modules/layers/powder-layer.js?v=2.7';
 import {
   renderGazeLayerToCanvas, renderGazeLayerAsync,
   drawGazeTargetReticle, resolveGazeTarget
-} from '../modules/layers/gaze-layer.js?v=2.6';
+} from '../modules/layers/gaze-layer.js?v=2.7';
 
 const imageCache = new Map();
 
@@ -253,7 +254,7 @@ export function getExportDimensions(aspectKey, exportPreset) {
 function runSlitInWorkerOrFallback(job, onProgress, isCancelled) {
   return new Promise((resolve, reject) => {
     let worker = null;
-    try { worker = new Worker(new URL('./export-worker.js?v=2.6', import.meta.url), { type: 'module' }); }
+    try { worker = new Worker(new URL('./export-worker.js?v=2.7', import.meta.url), { type: 'module' }); }
     catch (_err) { worker = null; }
 
     if (worker) {
@@ -357,6 +358,8 @@ export class Compositor {
     this.imageLayerCache = new Map();
     this.terrainCacheByLayer = new Map();
     this.bleedCache = new Map();
+    this.powderCache = new Map();
+    this.lastPowderMeta = null;
     this.lastTerrainSolar = null;
     this.showReticle = true;
     this.isPickingGazeTarget = false;
@@ -392,6 +395,7 @@ export class Compositor {
     this.imageLayerCache.clear();
     this.terrainCacheByLayer.clear();
     this.bleedCache.clear();
+    this.powderCache.clear();
   }
 
   /** Vymaže cache jednej konkrétnej vrstvy (ostatné vrstvy zostanú nedotknuté) */
@@ -401,6 +405,7 @@ export class Compositor {
     this.imageLayerCache.delete(layerId);
     this.terrainCacheByLayer.delete(layerId);
     this.bleedCache.delete(layerId);
+    this.powderCache.delete(layerId);
   }
 
   /** Odstráni záznamy vrstiev, ktoré už v zásobníku neexistujú */
@@ -411,6 +416,7 @@ export class Compositor {
     for (const id of this.imageLayerCache.keys()) if (!valid.has(id)) this.imageLayerCache.delete(id);
     for (const id of this.terrainCacheByLayer.keys()) if (!valid.has(id)) this.terrainCacheByLayer.delete(id);
     for (const id of this.bleedCache.keys()) if (!valid.has(id)) this.bleedCache.delete(id);
+    for (const id of this.powderCache.keys()) if (!valid.has(id)) this.powderCache.delete(id);
   }
 
   /** Vráti uložený stav renderu (progress) všetkých vrstiev Štrbina pre JSON zálohu v4 */
@@ -608,6 +614,19 @@ export class Compositor {
           this.bleedCache.set(layer.id, { key, canvas: cvs });
           if (onStatus) onStatus(null);
         }
+      } else if (layer.type === 'powder') {
+        const track = this.gpxStore.getById(layer.params?.trackId);
+        const { points, geo } = this.gpxStore.project(track?.id, this.W, this.H, showFooter);
+        if (!geo) continue;
+        const key = `${this.W}x${this.H}|${track?.id}|${track?.cropStartM}|${track?.cropEndM}|${track?.curveSmooth}|${geo.bounds.minLat.toFixed(5)}|${geo.bounds.minLon.toFixed(5)}|${geo.rotationDeg}|${JSON.stringify(layer.params || {})}`;
+        const cached = this.powderCache.get(layer.id);
+        if (!cached || cached.key !== key) {
+          if (onStatus) onStatus('Sypem prach na GPS reliéf...');
+          const res = await renderPowderLayerToCanvas(layer, points, geo, this.W, this.H, this.scaleF, false);
+          this.lastPowderMeta = res;
+          this.powderCache.set(layer.id, { key, ...res });
+          if (onStatus) onStatus(null);
+        }
       }
     }
   }
@@ -628,6 +647,7 @@ export class Compositor {
       if (l.type === 'image' && this.imageLayerCache.has(l.id)) { hasNonPaper = true; break; }
       if (l.type === 'terrain' && this.terrainCacheByLayer.has(l.id)) { hasNonPaper = true; break; }
       if (l.type === 'bleed' && this.bleedCache.has(l.id)) { hasNonPaper = true; break; }
+      if (l.type === 'powder' && this.powderCache.has(l.id)) { hasNonPaper = true; break; }
       if (l.type === 'slit' && this.slitStore.get(l.id)?.hasRendered) { hasNonPaper = true; break; }
     }
     if (!hasNonPaper) return null;
@@ -650,6 +670,9 @@ export class Compositor {
         if (c) { ctx.save(); ctx.globalAlpha = op; ctx.globalCompositeOperation = blend; ctx.drawImage(c, 0, 0, this.W, this.H); ctx.restore(); }
       } else if (l.type === 'bleed') {
         const c = this.bleedCache.get(l.id)?.canvas;
+        if (c) { ctx.save(); ctx.globalAlpha = op; ctx.globalCompositeOperation = blend; ctx.drawImage(c, 0, 0, this.W, this.H); ctx.restore(); }
+      } else if (l.type === 'powder') {
+        const c = this.powderCache.get(l.id)?.canvas;
         if (c) { ctx.save(); ctx.globalAlpha = op; ctx.globalCompositeOperation = blend; ctx.drawImage(c, 0, 0, this.W, this.H); ctx.restore(); }
       } else if (l.type === 'slit') {
         const e = this.slitStore.get(l.id);
@@ -680,6 +703,7 @@ export class Compositor {
       if ((l.type === 'image' && this.imageLayerCache.has(l.id)) ||
           (l.type === 'terrain' && this.terrainCacheByLayer.has(l.id)) ||
           (l.type === 'bleed' && this.bleedCache.has(l.id)) ||
+          (l.type === 'powder' && this.powderCache.has(l.id)) ||
           (l.type === 'slit' && this.slitStore.get(l.id)?.hasRendered)) {
         hasVisibleUnder = true;
         break;
@@ -706,6 +730,9 @@ export class Compositor {
         if (c) { ctx.save(); ctx.globalAlpha = op; ctx.globalCompositeOperation = blend; ctx.drawImage(c, 0, 0, this.W, this.H); ctx.restore(); }
       } else if (l.type === 'bleed') {
         const c = this.bleedCache.get(l.id)?.canvas;
+        if (c) { ctx.save(); ctx.globalAlpha = op; ctx.globalCompositeOperation = blend; ctx.drawImage(c, 0, 0, this.W, this.H); ctx.restore(); }
+      } else if (l.type === 'powder') {
+        const c = this.powderCache.get(l.id)?.canvas;
         if (c) { ctx.save(); ctx.globalAlpha = op; ctx.globalCompositeOperation = blend; ctx.drawImage(c, 0, 0, this.W, this.H); ctx.restore(); }
       } else if (l.type === 'slit') {
         const e = this.slitStore.get(l.id);
@@ -914,6 +941,15 @@ export class Compositor {
           targetCtx.drawImage(c, 0, 0, W, H);
           targetCtx.restore();
         }
+      } else if (layer.type === 'powder') {
+        const c = this.powderCache.get(layer.id)?.canvas;
+        if (c) {
+          targetCtx.save();
+          targetCtx.globalAlpha = op * underSmearedFactor;
+          targetCtx.globalCompositeOperation = blend;
+          targetCtx.drawImage(c, 0, 0, W, H);
+          targetCtx.restore();
+        }
 
       } else if (layer.type === 'slit') {
         const entry = this.slitStore.get(layer.id);
@@ -1054,6 +1090,19 @@ export class Compositor {
         const bCvs = renderBleedLayerToCanvas(layer, points, simW, simH, scaleF, true);
         simCtx.save(); simCtx.globalAlpha = op; simCtx.globalCompositeOperation = blend; simCtx.drawImage(bCvs, 0, 0); simCtx.restore();
         nonPaperCtx.save(); nonPaperCtx.globalAlpha = op; nonPaperCtx.globalCompositeOperation = blend; nonPaperCtx.drawImage(bCvs, 0, 0); nonPaperCtx.restore();
+        hasNonPaperUnderlay = true;
+      } else if (layer.type === 'powder') {
+        const track = this.gpxStore.getById(layer.params?.trackId);
+        const { points, geo } = this.gpxStore.project(track?.id, simW, simH, showFooter);
+        if (!geo) continue;
+        const pCvs = await renderPowderLayerAsync(layer, points, geo, simW, simH, scaleF, {
+          onProgress: (pct) => {
+            if (onProgress) onProgress(Math.max(6, Math.min(92, pct)), `Prach & Reliéf B1 (${dim.outW}×${dim.outH}) · ${pct}%`);
+          },
+          isCancelled
+        });
+        simCtx.save(); simCtx.globalAlpha = op; simCtx.globalCompositeOperation = blend; simCtx.drawImage(pCvs, 0, 0); simCtx.restore();
+        nonPaperCtx.save(); nonPaperCtx.globalAlpha = op; nonPaperCtx.globalCompositeOperation = blend; nonPaperCtx.drawImage(pCvs, 0, 0); nonPaperCtx.restore();
         hasNonPaperUnderlay = true;
       } else if (layer.type === 'slit' && layer.params?.slitMode === 'gaze') {
         // Zorný kužeľ: ak ide o čistý vektor/šrafovanie pri 200/300 DPI a nad ním nie je ďalšia štrbina,

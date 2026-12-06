@@ -2,15 +2,15 @@
  * ŠTRBINA // GPX v2 — Hlavný modul aplikácie (Zero-Build ES Moduly)
  * ========================================================================== */
 
-import { ASPECTS, DEFAULT_PALETTES, clamp, lerp, rgbToHex, debounce, slugify } from './core/utils.js?v=2.6';
+import { ASPECTS, DEFAULT_PALETTES, clamp, lerp, rgbToHex, debounce, slugify } from './core/utils.js?v=2.7';
 import { bus, EVENTS } from './core/events.js';
 import { registry } from './core/registry.js';
 import { saveStoredTracks, loadStoredTracks, clearStoredTracks, savePrefs, loadPrefs } from './core/persistence.js';
-import { gpxStore, parseGpxXml, buildFullTrack } from './core/gpx-store.js?v=2.6';
-import { layerStack, BLEND_MODES, LAYER_TYPE_META } from './core/layer-stack.js?v=2.6';
-import { stepSlitSimulation, updateBladeEdgeMask } from './core/slit-engine.js?v=2.6';
+import { gpxStore, parseGpxXml, buildFullTrack } from './core/gpx-store.js?v=2.7';
+import { layerStack, BLEND_MODES, LAYER_TYPE_META } from './core/layer-stack.js?v=2.7';
+import { stepSlitSimulation, updateBladeEdgeMask } from './core/slit-engine.js?v=2.7';
 import { getScannerMaxCursor } from './core/slit-geometry.js';
-import { Compositor, getExportDimensions } from './core/compositor.js?v=2.6';
+import { Compositor, getExportDimensions } from './core/compositor.js?v=2.7';
 import { buildSchemaControls } from './core/ui-builder.js';
 
 import { register as regImpasto } from './modules/brushes/impasto.js';
@@ -18,22 +18,23 @@ import { register as regStretch } from './modules/brushes/stretch.js';
 import { register as regToner } from './modules/brushes/toner.js';
 import { register as regMagnet } from './modules/brushes/magnet.js';
 import { register as regWetInk } from './modules/brushes/wet-ink.js';
-import { register as regIves } from './modules/brushes/ives-fragment.js?v=2.6';
-import { register as regRadialToner } from './modules/brushes/radial-toner.js?v=2.6';
-import { register as regAngledLinear } from './modules/scanners/angled-linear.js?v=2.6';
+import { register as regIves } from './modules/brushes/ives-fragment.js?v=2.7';
+import { register as regRadialToner } from './modules/brushes/radial-toner.js?v=2.7';
+import { register as regAngledLinear } from './modules/scanners/angled-linear.js?v=2.7';
 import { register as regNormalArc } from './modules/scanners/normal-arc.js';
 import { register as regTerrain, terrainLayerPlugin } from './modules/layers/terrain-layer.js';
 import { register as regBleed, bleedLayerPlugin } from './modules/layers/bleed-layer.js';
+import { register as regPowder, powderLayerPlugin } from './modules/layers/powder-layer.js?v=2.7';
 import {
   register as regGaze, getDefaultGazeParams, computeGazeAngleDeg,
   resolveGazeTarget, canvasPointToTargetOffset
-} from './modules/layers/gaze-layer.js?v=2.6';
+} from './modules/layers/gaze-layer.js?v=2.7';
 
 regImpasto(registry); regStretch(registry); regToner(registry);
 regMagnet(registry); regWetInk(registry);
 regIves(registry); regRadialToner(registry);
 regAngledLinear(registry); regNormalArc(registry);
-regTerrain(registry); regBleed(registry); regGaze(registry);
+regTerrain(registry); regBleed(registry); regPowder(registry); regGaze(registry);
 
 const app = {
   aspect: 'b1-portrait',
@@ -635,6 +636,7 @@ function renderLayerInspector() {
   if (layer.type === 'slit') renderSlitInspector(layer);
   else if (layer.type === 'terrain') renderTerrainInspector(layer);
   else if (layer.type === 'bleed') renderBleedInspector(layer);
+  else if (layer.type === 'powder') renderPowderInspector(layer);
   else if (layer.type === 'image') renderImageInspector(layer);
   else if (layer.type === 'paper') renderPaperInspector(layer);
   else if (layer.type === 'vector') renderVectorInspector(layer);
@@ -1155,6 +1157,51 @@ function renderSlitInspector(layer) {
 }
 
 
+
+function renderPowderInspector(layer) {
+  const sec = document.createElement('div');
+  sec.className = 'section';
+  const meta = compositor.lastPowderMeta;
+  const statusTxt = meta
+    ? (meta.isFallback
+      ? `Offline syntetický terén · ${meta.particleCount || 0} častíc`
+      : `AWS DEM (${meta.tileCount} dlaždíc) · ${meta.particleCount || 0} vyvrhnutých častíc`)
+    : 'Sypký prach/cukor na GPS teréne + brázda a balistika GPX';
+
+  sec.innerHTML = `
+    <div class="section-head">
+      <span class="section-title">Prach &amp; Reliéf (Posyp DEM)</span>
+      <button id="btnRefreshPowder" class="sm">↺ Prepočítať</button>
+    </div>
+    <div class="mono-small" style="margin-bottom:8px; line-height:1.35;">${escapeHtml(statusTxt)}</div>
+    <div class="control-group">
+      <label class="control-label" style="display:block; margin-bottom:4px;">GPX trasa &amp; GPS súradnice</label>
+      <select id="powderTrackSel">${buildTrackSelectorHtml(layer.params.trackId)}</select>
+    </div>
+    <div id="powderSchemaWrap" class="control-divider"></div>
+  `;
+  el.layerInspector.appendChild(sec);
+
+  const triggerUpdate = () => {
+    compositor.invalidateLayer(layer.id);
+    refreshDisplayPreservingSlits({ refreshLiveSliceIfUncommitted: false });
+  };
+
+  sec.querySelector('#powderTrackSel').addEventListener('change', (e) => {
+    layer.params.trackId = e.target.value || null;
+    triggerUpdate();
+  });
+  sec.querySelector('#btnRefreshPowder').addEventListener('click', () => {
+    compositor.invalidateLayer(layer.id);
+    refreshDisplayPreservingSlits({ refreshLiveSliceIfUncommitted: false }).then(renderLayerInspector);
+  });
+
+  buildSchemaControls(sec.querySelector('#powderSchemaWrap'), powderLayerPlugin.params, layer.params, {
+    onInput: () => { compositor.invalidateLayer(layer.id); debouncedRefreshStatic(); },
+    onChange: () => triggerUpdate()
+  });
+}
+
 function renderBleedInspector(layer) {
   const sec = document.createElement('div');
   sec.className = 'section';
@@ -1666,7 +1713,11 @@ function bindEvents() {
       await rebuildSlitLayer(added.id, { runSliceIfEnabled: true });
       return;
     }
-    const added = layerStack.add(type, { params: { trackId: gpxStore.getActive()?.id || null } });
+    const extraParams = { trackId: gpxStore.getActive()?.id || null };
+    if (type === 'powder') {
+      extraParams.powderColor = compositor.isDarkPaper() ? '#f3efe6' : '#18181b';
+    }
+    const added = layerStack.add(type, { params: extraParams });
     if (type === 'slit') {
       await rebuildSlitLayer(added.id, { runSliceIfEnabled: true });
     } else {

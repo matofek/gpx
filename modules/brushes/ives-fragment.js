@@ -5,7 +5,7 @@
  * (bez mriežkových štvorcov — čisté architektonické rezy prechodovej štrbiny)
  * ========================================================================== */
 
-import { clamp, lerp, hash2D, getPointMetricNorm } from '../../core/utils.js?v=2.6';
+import { clamp, lerp, hash2D, getPointMetricNorm } from '../../core/utils.js?v=2.7';
 import { resolveBladeGeometry } from '../../core/slit-geometry.js';
 
 function sampleCrispRgba(buf, W, H, x, y, edgeMode, out) {
