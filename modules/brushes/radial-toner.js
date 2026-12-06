@@ -52,7 +52,8 @@ export const radialTonerBrush = {
         { value: 'axis-to-edge',        label: 'Od osi po okraj (Min → Max)' },
         { value: 'edge-to-axis',        label: 'Od okraja k osi (Max → Min)' },
         { value: 'across-profile',      label: 'Naprieč profilom (zľava doprava)' },
-        { value: 'metric-core-to-edge', label: 'GPX metrika na osi → posun k okraju' }
+        { value: 'metric-core-to-edge', label: 'GPX metrika na osi → okraj (Min)' },
+        { value: 'metric-core-to-max',  label: 'GPX metrika na osi → okraj (Max)' }
       ]
     },
     { key: 'gradientBias', label: 'Krivka prechodu (stred ↔ okraj)', type: 'range', min: 20, max: 300, step: 5, default: 100, unit: '%' },
@@ -269,11 +270,14 @@ export const radialTonerBrush = {
           } else if (gradientMode === 'across-profile') {
             const sNorm = clamp((side * u + 1) * 0.5, 0, 1);
             gradT = Math.pow(sNorm, gamma);
-          } else {
-            // 'metric-core-to-edge': farba na osi vychádza z GPX metriky a smerom k okraju sa posúva paletou
+          } else if (gradientMode === 'metric-core-to-max') {
+            // Spojitý posun od GPX metriky na osi vždy smerom k poslednej farbe palety (Max = 1)
             const cCore = lerp(prevS.cNorm, currS.cNorm, t);
-            const shift = Math.pow(u, gamma) * (cCore < 0.5 ? 1.0 - cCore : -cCore);
-            gradT = clamp(cCore + shift, 0, 1);
+            gradT = lerp(cCore, 1.0, Math.pow(u, gamma));
+          } else {
+            // 'metric-core-to-edge': spojitý posun od GPX metriky na osi vždy smerom k prvej farbe palety (Min = 0)
+            const cCore = lerp(prevS.cNorm, currS.cNorm, t);
+            gradT = lerp(cCore, 0.0, Math.pow(u, gamma));
           }
 
           // Mierkovo nezávislé tonerové mikrozrno (risograph dither v prechode, žiadne diery v alfe)

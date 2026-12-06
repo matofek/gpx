@@ -10,7 +10,7 @@ import { gpxStore, parseGpxXml, buildFullTrack } from './core/gpx-store.js';
 import { layerStack, BLEND_MODES, LAYER_TYPE_META } from './core/layer-stack.js?v=2.4';
 import { stepSlitSimulation, updateBladeEdgeMask } from './core/slit-engine.js?v=2.4';
 import { getScannerMaxCursor } from './core/slit-geometry.js';
-import { Compositor, getExportDimensions } from './core/compositor.js?v=2.4';
+import { Compositor, getExportDimensions } from './core/compositor.js?v=2.4.1';
 import { buildSchemaControls } from './core/ui-builder.js';
 
 import { register as regImpasto } from './modules/brushes/impasto.js';
@@ -19,7 +19,7 @@ import { register as regToner } from './modules/brushes/toner.js';
 import { register as regMagnet } from './modules/brushes/magnet.js';
 import { register as regWetInk } from './modules/brushes/wet-ink.js';
 import { register as regIves } from './modules/brushes/ives-fragment.js?v=2.4';
-import { register as regRadialToner } from './modules/brushes/radial-toner.js?v=2.4';
+import { register as regRadialToner } from './modules/brushes/radial-toner.js?v=2.4.1';
 import { register as regAngledLinear } from './modules/scanners/angled-linear.js?v=2.4';
 import { register as regNormalArc } from './modules/scanners/normal-arc.js';
 import { register as regTerrain, terrainLayerPlugin } from './modules/layers/terrain-layer.js';

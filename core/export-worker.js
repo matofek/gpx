@@ -12,7 +12,7 @@ import { register as regToner } from '../modules/brushes/toner.js';
 import { register as regMagnet } from '../modules/brushes/magnet.js';
 import { register as regWetInk } from '../modules/brushes/wet-ink.js';
 import { register as regIves } from '../modules/brushes/ives-fragment.js?v=2.4';
-import { register as regRadialToner } from '../modules/brushes/radial-toner.js?v=2.4';
+import { register as regRadialToner } from '../modules/brushes/radial-toner.js?v=2.4.1';
 import { register as regAngled } from '../modules/scanners/angled-linear.js?v=2.4';
 import { register as regNormal } from '../modules/scanners/normal-arc.js';
 
