@@ -8,16 +8,16 @@
 import {
   ASPECTS, DEFAULT_PALETTES, clamp, hexToRgb, isDarkColor,
   sampleColorStops, getPointMetricNorm, fastNoise, slugify
-} from './utils.js?v=2.5.1';
+} from './utils.js?v=2.6';
 import { registry } from './registry.js';
-import { createSlitSimulation, stepSlitSimulation } from './slit-engine.js?v=2.5.1';
+import { createSlitSimulation, stepSlitSimulation } from './slit-engine.js?v=2.6';
 import { getScannerMaxCursor } from './slit-geometry.js';
 import { renderTerrainLayerToCanvas } from '../modules/layers/terrain-layer.js';
 import { renderBleedLayerToCanvas } from '../modules/layers/bleed-layer.js';
 import {
   renderGazeLayerToCanvas, renderGazeLayerAsync,
   drawGazeTargetReticle, resolveGazeTarget
-} from '../modules/layers/gaze-layer.js?v=2.5.1';
+} from '../modules/layers/gaze-layer.js?v=2.6';
 
 const imageCache = new Map();
 
@@ -253,7 +253,7 @@ export function getExportDimensions(aspectKey, exportPreset) {
 function runSlitInWorkerOrFallback(job, onProgress, isCancelled) {
   return new Promise((resolve, reject) => {
     let worker = null;
-    try { worker = new Worker(new URL('./export-worker.js?v=2.5.1', import.meta.url), { type: 'module' }); }
+    try { worker = new Worker(new URL('./export-worker.js?v=2.6', import.meta.url), { type: 'module' }); }
     catch (_err) { worker = null; }
 
     if (worker) {
@@ -960,9 +960,12 @@ export class Compositor {
     if (includeReticle && primarySlit && primarySlit.visible) {
       const entry = this.slitStore.get(primarySlit.id);
       if (entry?.isGaze && (this.showReticle || this.isPickingGazeTarget)) {
-        const tgt = entry.target || resolveGazeTarget(entry.points, W, H, primarySlit.params?.gazeParams);
-        const activePt = (!entry.isFinished && entry.hasRendered) ? entry.lastPoint : null;
-        drawGazeTargetReticle(targetCtx, W, H, tgt, this.isPickingGazeTarget, activePt);
+        const dirMode = primarySlit.params?.gazeParams?.directionMode || 'target';
+        if (dirMode !== 'track-forward') {
+          const tgt = entry.target || resolveGazeTarget(entry.points, W, H, primarySlit.params?.gazeParams);
+          const activePt = (!entry.isFinished && entry.hasRendered) ? entry.lastPoint : null;
+          drawGazeTargetReticle(targetCtx, W, H, tgt, this.isPickingGazeTarget, activePt);
+        }
       } else if (this.showReticle && entry?.sim) {
         drawReticle(targetCtx, W, H, entry.sim.prevBlade, entry.sim.isReversed, entry.sim.isFinished);
       }

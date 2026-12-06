@@ -1,41 +1,50 @@
 /* ==========================================================================
- * ŠTRBINA // GPX v2 — Modul: Zorný kužeľ (Target Fixation / Harbor Gaze)
+ * ŠTRBINA // GPX v2.6 — Modul: Zorný kužeľ (Target Fixation / Forward Gaze)
  *
- * V každom vzorkovanom bode GPX trasy P_i vykresľuje zorný klin (trojuholník)
- * mieriaci na kotviaci cieľový bod T (prístav / koniec zjazdu).
- * - Uhol otvorenia α je nepriamo úmerný rýchlosti v_i (tunelové videnie)
- * - Nelineárny axiálny gradient (multi-stop falloff) proti prepalu pri prekryve
- * - Hairline obrysové lúče, vnútorné šrafovanie, tonerové zrno a Slit-Wedge
- *   (fyzické rezanie/prenos textúry podkladovej mapy/terénu do plochy klinu)
- * - Natívne ostrý export do plného ISO B1 (150–300 DPI)
+ * V každom vzorkovanom bode GPX trasy P_i vykresľuje zorný kužeľ smerujúci:
+ *  - k pevnému cieľovému bodu T (Harbor Gaze),
+ *  - priamo po trase v smere jazdy (Forward Gaze s voliteľným výhľadom dopredu),
+ *  - alebo plynulo medzi trasou a cieľom T (Hybrid).
+ *
+ * Riadenie uhla otvorenia α:
+ *  - Brzdenie & nájazd do zákruty zužujú kužeľ (sústredenie na apex zákruty),
+ *  - čisté brzdenie Δv, tunelové videnie podľa rýchlosti alebo pomalé úseky.
+ *
+ * Okraje kužeľa:
+ *  - Mierkovo nezávislé 18-vrstvové cos² bočné rozmazanie (edgeSoftness 0–100 %)
+ *    pre dokonale mäkké, atmosférické zorné pole až do ISO B1 (150–300 DPI).
  * ========================================================================== */
 
 import {
   DEFAULT_PALETTES, clamp, lerp, hexToRgb,
   sampleColorStops, getPointMetricNorm, posterCrispGrain
-} from '../../core/utils.js?v=2.5.1';
+} from '../../core/utils.js?v=2.6';
 
 /** Predvolené parametre modulu Zorný kužeľ */
 export function getDefaultGazeParams() {
   return {
+    directionMode: 'target',         // 'target' | 'track-forward' | 'hybrid'
+    lookAhead: 6,                    // 0..30 (počet bodov výhľadu dopredu po trase)
     targetAnchor: 'track-end',       // 'track-end' | 'lowest-point' | 'canvas-center'
     targetOffsetX: 0,                // -100..100 (% šírky plátna)
     targetOffsetY: 0,                // -100..100 (% výšky plátna)
     apexMode: 'rider-to-target',     // 'rider-to-target' | 'target-to-rider'
-    minAngle: 6,                     // 2..45 (° na rýchlych rovinkách)
-    maxAngle: 72,                    // 15..140 (° v pomalých vracačkách)
-    angleCurve: 1.2,                 // 0.4..3.0 (strmosť zúženia pri vyššej rýchlosti)
-    rayReach: 100,                   // 10..180 (% vzdialenosti medzi P_i a T)
+    angleDriver: 'braking-narrow',   // 'braking-narrow' | 'braking-pure' | 'speed-tunnel' | 'slow-narrow'
+    minAngle: 6,                     // 2..45 (° zúžené sústredenie)
+    maxAngle: 72,                    // 15..140 (° široké periférne videnie)
+    angleCurve: 1.2,                 // 0.4..3.0 (strmosť zúženia)
+    rayReach: 100,                   // 10..180 (% dĺžky/dosahu lúča)
     sampleStep: 4,                   // 1..30 (krok vzorkovania bodov GPX)
+    edgeSoftness: 75,                // 0..100 (% bočného rozmazania okrajov kužeľa)
     wedgeOpacity: 16,                // 2..65 (% krytia jedného lúča)
     falloff: 1.8,                    // 0.4..4.0 (mocnina úbytku krytia pozdĺž osi)
     wedgeBlend: 'screen',            // 'source-over' | 'screen' | 'lighter' | 'multiply'
     textureMode: 'clean',            // 'clean' | 'hatch' | 'slit-wedge' | 'toner-grain'
     textureStrength: 55,             // 0..100 (% intenzity šrafovania / slit-wedge / zrna)
-    hairlineStrength: 35,            // 0..100 (% krytia obrysových lúčov)
+    hairlineStrength: 0,             // 0..100 (% krytia obrysových lúčov; 0 = čisto mäkký okraj)
     hairlineWidth: 0.75,             // 0.25..3.0 (hrúbka obrysovej linky v ref. px)
-    showCenterAxis: false,           // Vodiaca os kužeľa P_i -> T
-    gazeColorMetric: 'speed'         // 'speed' | 'decel' | 'ele' | 'grade' | 'hr' | 'mono'
+    showCenterAxis: false,           // Vodiaca os kužeľa
+    gazeColorMetric: 'decel'         // 'decel' | 'speed' | 'ele' | 'grade' | 'hr' | 'mono'
   };
 }
 
@@ -78,6 +87,119 @@ export function canvasPointToTargetOffset(points, W, H, gazeParams, cx, cy) {
   };
 }
 
+/** Vypočíta uhol otvorenia kužeľa α (°) pre bod `pt` podľa zvoleného `angleDriver` */
+export function computeGazeAngleDeg(pt, gp) {
+  const minA = clamp(gp.minAngle ?? 6, 1, 140);
+  const maxA = Math.max(minA, clamp(gp.maxAngle ?? 72, 2, 150));
+  const curve = clamp(gp.angleCurve ?? 1.2, 0.35, 3.0);
+  const driver = gp.angleDriver || 'braking-narrow';
+
+  // focus ∈ [0..1]: 1 = maximálne sústredenie (úzky kužeľ = minA), 0 = uvoľnené periférne videnie (maxA)
+  let focus = 0;
+  if (driver === 'braking-narrow') {
+    // Brzdenie Δv + nájazd do ostrých zákrut sťahujú pohľad na apex zákruty
+    const brake = clamp(pt?.nDecel ?? 0, 0, 1);
+    const corner = clamp(pt?.nCurv ?? 0, 0, 1);
+    focus = clamp(Math.max(brake, corner * 0.5), 0, 1);
+  } else if (driver === 'braking-pure') {
+    focus = clamp(pt?.nDecel ?? 0, 0, 1);
+  } else if (driver === 'slow-narrow') {
+    focus = clamp(1 - (pt?.nSpeed ?? 0.5), 0, 1);
+  } else {
+    // 'speed-tunnel': klasické tunelové videnie pri vysokej rýchlosti
+    focus = clamp(pt?.nSpeed ?? 0.5, 0, 1);
+  }
+
+  const tWide = Math.pow(clamp(1 - focus, 0, 1), curve);
+  return lerp(minA, maxA, tWide);
+}
+
+/** Vypočíta smerový vektor a dĺžku lúča pre bod `points[ptIdx]` podľa `directionMode` */
+function computeGazeRayGeometry(points, ptIdx, target, W, H, scaleF, gp) {
+  const pt = points[ptIdx];
+  const mode = gp.directionMode || 'target';
+  const reachFrac = clamp((gp.rayReach ?? 100) / 100, 0.05, 2.2);
+
+  // A) Smer priamo po trase (dotyčnica alebo výhľad dopredu po krivke o `lookAhead` bodov)
+  let fwdUx = pt.rtx ?? Math.cos(pt.ang || 0);
+  let fwdUy = pt.rty ?? Math.sin(pt.ang || 0);
+  const lookAhead = Math.max(0, Math.round(gp.lookAhead ?? 6));
+  if (lookAhead > 0 && ptIdx < points.length - 1) {
+    const aheadPt = points[Math.min(points.length - 1, ptIdx + lookAhead)];
+    const adx = aheadPt.cx - pt.cx;
+    const ady = aheadPt.cy - pt.cy;
+    const alen = Math.hypot(adx, ady);
+    if (alen > 1.5 * scaleF) {
+      fwdUx = adx / alen;
+      fwdUy = ady / alen;
+    }
+  }
+  const fLen = Math.hypot(fwdUx, fwdUy) || 1;
+  fwdUx /= fLen;
+  fwdUy /= fLen;
+
+  // Referenčná dĺžka pre jazdný smer (rýchlejšie úseky vrhajú dlhší pohľad dopredu)
+  const fwdDist = Math.min(W, H) * 0.42 * (0.52 + (pt.nSpeed ?? 0.5) * 0.72);
+
+  if (mode === 'track-forward') {
+    return {
+      ax: pt.cx,
+      ay: pt.cy,
+      ux: fwdUx,
+      uy: fwdUy,
+      L: fwdDist * reachFrac,
+      isTargetApex: false
+    };
+  }
+
+  // B) Smer k cieľu T
+  const dxT = target.x - pt.cx;
+  const dyT = target.y - pt.cy;
+  const distT = Math.hypot(dxT, dyT);
+  if (distT < 2.5 * scaleF) return null;
+  const tgtUx = dxT / distT;
+  const tgtUy = dyT / distT;
+
+  if (mode === 'hybrid') {
+    // Plynulý prechod zo smeru jazdy na cieľ T podľa postupu po trase (0.15 -> 0.92)
+    const prog = points.length > 1 ? ptIdx / (points.length - 1) : 0.5;
+    const wT = clamp(0.15 + prog * 0.78, 0, 1);
+    const bx = lerp(fwdUx, tgtUx, wT);
+    const by = lerp(fwdUy, tgtUy, wT);
+    const bLen = Math.hypot(bx, by) || 1;
+    const L = lerp(fwdDist, distT, wT) * reachFrac;
+    return {
+      ax: pt.cx,
+      ay: pt.cy,
+      ux: bx / bLen,
+      uy: by / bLen,
+      L,
+      isTargetApex: false
+    };
+  }
+
+  // C) Čistý režim 'target' (Harbor Gaze) vrátane voľby špičky u jazdca alebo v cieli T
+  const L = distT * reachFrac;
+  if (gp.apexMode === 'target-to-rider') {
+    return {
+      ax: target.x,
+      ay: target.y,
+      ux: -tgtUx,
+      uy: -tgtUy,
+      L,
+      isTargetApex: true
+    };
+  }
+  return {
+    ax: pt.cx,
+    ay: pt.cy,
+    ux: tgtUx,
+    uy: tgtUy,
+    L,
+    isTargetApex: false
+  };
+}
+
 function resolvePaletteStops(layerParams) {
   const palKey = layerParams?.palette || 'swiss';
   if (palKey === 'custom' && layerParams?.customColors) {
@@ -110,55 +232,60 @@ export function buildGazeSampleIndices(points, sampleStep, progressFrac = 1.0) {
   return indices;
 }
 
-/**
- * Vykreslí jeden zorný klin pre bod GPX trasy `pt`.
- * Podporuje čistý axiálny gradient, šrafovanie, Slit-Wedge rez podkladu aj hairline obrysy.
- */
-function drawSingleWedge(ctx, pt, target, gp, layerParams, stops, enabledStops, scaleF, underlayCanvas, sliceCvs, sliceCtx) {
-  const dxT = target.x - pt.cx;
-  const dyT = target.y - pt.cy;
-  const dist = Math.hypot(dxT, dyT);
-  if (dist < 2.5 * scaleF) return;
-
-  const minA = clamp(gp.minAngle ?? 6, 1, 140);
-  const maxA = Math.max(minA, clamp(gp.maxAngle ?? 72, 2, 150));
-  const curve = clamp(gp.angleCurve ?? 1.2, 0.35, 3.0);
-
-  // Tunelové videnie: vysoká rýchlosť -> úzky ostrý klin; brzdenie/vracačka -> široký záber
-  const tSlow = Math.pow(clamp(1 - (pt.nSpeed ?? 0.5), 0, 1), curve);
-  const alphaDeg = lerp(minA, maxA, tSlow);
-  const halfRad = (clamp(alphaDeg, 1, 150) * Math.PI) / 360;
-
-  const reachFrac = clamp((gp.rayReach ?? 100) / 100, 0.05, 2.2);
-  const L = dist * reachFrac;
-  const halfBase = L * Math.tan(halfRad);
-  const apexMode = gp.apexMode || 'rider-to-target';
-
-  // Jednotkový vektor osi od špičky (A) k základni (B)
-  let ax, ay, ux, uy;
-  if (apexMode === 'target-to-rider') {
-    ax = target.x;
-    ay = target.y;
-    ux = -dxT / dist;
-    uy = -dyT / dist;
-  } else {
-    ax = pt.cx;
-    ay = pt.cy;
-    ux = dxT / dist;
-    uy = dyT / dist;
+/** Predpočíta 18-vrstvový cos² profil pre dokonale mäkké bočné rozmazanie okrajov */
+function buildFeatherProfile(edgeSoftnessPct, baseAlpha, blendMode) {
+  const soft = clamp((edgeSoftnessPct ?? 75) / 100, 0, 1);
+  if (soft <= 0.02) {
+    return {
+      layers: [1.0],
+      perLayerAlpha: baseAlpha,
+      outerExpand: 1.0
+    };
   }
 
+  const M = Math.round(lerp(8, 18, soft));
+  const uCore = 1 - soft;
+  const outerExpand = 1 + 0.45 * soft;
+  const layers = new Array(M);
+  for (let m = 0; m < M; m++) {
+    const h = (m + 0.5) / M;
+    const t = (2 / Math.PI) * Math.acos(Math.sqrt(h));
+    layers[m] = uCore + (1 - uCore) * t;
+  }
+
+  const perLayerAlpha = (blendMode === 'lighter')
+    ? (baseAlpha / M)
+    : (1 - Math.pow(Math.max(0.0001, 1 - baseAlpha), 1 / M));
+
+  return { layers, perLayerAlpha, outerExpand };
+}
+
+/**
+ * Vykreslí jeden zorný kužeľ pre bod `points[ptIdx]`.
+ * Podporuje smer na cieľ T aj priamo po trase, 18-vrstvové bočné rozmazanie okrajov,
+ * Slit-Wedge rez podkladu, šrafovanie aj voliteľné hairline obrysy.
+ */
+function drawSingleWedge(ctx, points, ptIdx, target, W, H, gp, stops, enabledStops, scaleF, feather, underlayCanvas, sliceCvs, sliceCtx) {
+  const geom = computeGazeRayGeometry(points, ptIdx, target, W, H, scaleF, gp);
+  if (!geom || geom.L < 2.5 * scaleF) return;
+
+  const pt = points[ptIdx];
+  const { ax, ay, ux, uy, L, isTargetApex } = geom;
   const nx = -uy;
   const ny = ux;
+
+  const alphaDeg = computeGazeAngleDeg(pt, gp);
+  const halfRadNominal = (clamp(alphaDeg, 1, 152) * Math.PI) / 360;
+  // Mierne rozšírenie vonkajšej obálky pri mäkkom okraji zachová vizuálnu polovičnú šírku (FWHM)
+  const halfRadOuter = Math.min(Math.PI * 0.46, halfRadNominal * feather.outerExpand);
+  const halfBaseNominal = L * Math.tan(halfRadNominal);
+  const halfBaseOuter = L * Math.tan(halfRadOuter);
+
   const bx = ax + ux * L;
   const by = ay + uy * L;
-  const bLx = bx + nx * halfBase;
-  const bLy = by + ny * halfBase;
-  const bRx = bx - nx * halfBase;
-  const bRy = by - ny * halfBase;
 
-  // Farba z GPX metriky (rýchlosť, spomalenie Δv, výška, sklon, tep alebo mono)
-  const cMetric = gp.gazeColorMetric || 'speed';
+  // Farba z GPX metriky (brzdné zóny Δv, rýchlosť, výška, sklon, tep alebo mono)
+  const cMetric = gp.gazeColorMetric || 'decel';
   const isMono = cMetric === 'mono';
   const mNorm = isMono ? 0 : getPointMetricNorm(pt, cMetric);
   const rgb = sampleColorStops(stops, enabledStops, mNorm, isMono);
@@ -169,52 +296,38 @@ function drawSingleWedge(ctx, pt, target, gp, layerParams, stops, enabledStops, 
   const texMode = gp.textureMode || 'clean';
   const texStr = clamp((gp.textureStrength ?? 55) / 100, 0, 1);
 
-  // Vytvoríme 5-zastávkový nelineárny gradient pozdĺž osi lúča
-  // Pri 'rider-to-target': hustý u jazdca (A), plynulo mizne smerom k cieľu (B)
-  // Pri 'target-to-rider': hustý pri základni na jazdcovi (B), tlmí sa k špičke v cieli (A) proti prepalu
-  let gx0, gy0, gx1, gy1, tipAtten = false;
-  if (apexMode === 'target-to-rider') {
+  // Normalizovaný axiálny gradient (alfa 1 -> 0); finálne krytie vrstiev riadi ctx.globalAlpha
+  let gx0, gy0, gx1, gy1;
+  if (isTargetApex) {
     gx0 = bx; gy0 = by;
     gx1 = ax; gy1 = ay;
-    tipAtten = true;
   } else {
     gx0 = ax; gy0 = ay;
     gx1 = bx; gy1 = by;
   }
 
-  const grad = ctx.createLinearGradient(gx0, gy0, gx1, gy1);
+  const normGrad = ctx.createLinearGradient(gx0, gy0, gx1, gy1);
   const stopsT = [0, 0.22, 0.5, 0.78, 1.0];
   for (const st of stopsT) {
-    let aVal = baseAlpha * Math.pow(1 - st, falloff);
-    if (tipAtten && st > 0.85) {
+    let aVal = Math.pow(1 - st, falloff);
+    if (isTargetApex && st > 0.85) {
       aVal *= lerp(1, 0.15, (st - 0.85) / 0.15);
     }
-    grad.addColorStop(st, `rgba(${r},${g},${b},${aVal.toFixed(4)})`);
+    normGrad.addColorStop(st, `rgba(${r},${g},${b},${aVal.toFixed(4)})`);
   }
 
-  // Definujeme cestu zorného trojuholníka
   ctx.save();
-  ctx.beginPath();
-  ctx.moveTo(ax, ay);
-  ctx.lineTo(bLx, bLy);
-  ctx.lineTo(bRx, bRy);
-  ctx.closePath();
 
-  // 1. Slit-Wedge: prenesenie a axiálne natiahnutie pixelov podkladovej mapy/terénu do plochy klinu
+  // 1. Slit-Wedge: prenesenie a axiálne natiahnutie pixelov podkladu s mäkkým okrajom
   if (texMode === 'slit-wedge' && underlayCanvas && sliceCvs && sliceCtx && texStr > 0.02) {
-    ctx.save();
-    ctx.clip();
-
-    // Vyrežeme tenký pás podkladu kolmý na os pohľadu priamo v mieste jazdca P_i
-    const sampleWidth = Math.max(12 * scaleF, Math.min(halfBase * 1.4, Math.max(underlayCanvas.width, underlayCanvas.height) * 0.45));
+    const sampleWidth = Math.max(12 * scaleF, Math.min(halfBaseOuter * 1.35, Math.max(underlayCanvas.width, underlayCanvas.height) * 0.45));
     const sampleDepth = Math.max(3 * scaleF, 8 * scaleF);
     const sw = sliceCvs.width;
     const sh = sliceCvs.height;
+    const angRay = Math.atan2(uy, ux);
 
     sliceCtx.clearRect(0, 0, sw, sh);
     sliceCtx.save();
-    // Mapujeme pás okolo P_i (orientovaný pozdĺž ux, uy) do sliceCvs (sw × sh)
-    const angRay = Math.atan2(uy, ux);
     sliceCtx.translate(sw * 0.5, sh * 0.5);
     sliceCtx.scale(sw / sampleDepth, sh / Math.max(4, sampleWidth * 2));
     sliceCtx.rotate(-angRay);
@@ -222,44 +335,68 @@ function drawSingleWedge(ctx, pt, target, gp, layerParams, stops, enabledStops, 
     sliceCtx.drawImage(underlayCanvas, 0, 0);
     sliceCtx.restore();
 
-    // Premietneme pás do trojuholníka pozdĺž osi lúča
-    ctx.save();
-    ctx.globalAlpha = clamp(baseAlpha * (0.85 + texStr * 2.2), 0.04, 0.92);
-    ctx.translate(ax, ay);
-    ctx.rotate(angRay);
-    ctx.drawImage(sliceCvs, 0, -halfBase, L, halfBase * 2);
-    ctx.restore();
+    const slitPasses = feather.layers.length > 1 ? 5 : 1;
+    const slitTotalA = clamp(baseAlpha * (0.85 + texStr * 2.1), 0.04, 0.92);
+    const slitPerA = slitPasses > 1 ? (1 - Math.pow(1 - slitTotalA, 1 / slitPasses)) : slitTotalA;
 
-    // Jemný farebný závoj + úbytok krytia
-    ctx.fillStyle = grad;
-    ctx.fill();
-    ctx.restore();
-  } else {
-    // 2. Štandardná axiálna výplň
-    ctx.fillStyle = grad;
+    for (let sp = 0; sp < slitPasses; sp++) {
+      const uFrac = slitPasses > 1
+        ? feather.layers[Math.min(feather.layers.length - 1, Math.floor((sp / slitPasses) * feather.layers.length))]
+        : 1.0;
+      const hb = halfBaseOuter * uFrac;
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(ax, ay);
+      ctx.lineTo(bx + nx * hb, by + ny * hb);
+      ctx.lineTo(bx - nx * hb, by - ny * hb);
+      ctx.closePath();
+      ctx.clip();
+
+      ctx.globalAlpha = slitPerA;
+      ctx.translate(ax, ay);
+      ctx.rotate(angRay);
+      ctx.drawImage(sliceCvs, 0, -hb, L, hb * 2);
+      ctx.restore();
+    }
+  }
+
+  // 2. Hlavná axiálna výplň kužeľa s 18-vrstvovým bočným rozmazaním okrajov (bez ostrej hrany!)
+  ctx.fillStyle = normGrad;
+  ctx.globalAlpha = feather.perLayerAlpha;
+  const fLayers = feather.layers;
+  for (let m = 0; m < fLayers.length; m++) {
+    const hb = halfBaseOuter * fLayers[m];
+    ctx.beginPath();
+    ctx.moveTo(ax, ay);
+    ctx.lineTo(bx + nx * hb, by + ny * hb);
+    ctx.lineTo(bx - nx * hb, by - ny * hb);
+    ctx.closePath();
     ctx.fill();
   }
+  ctx.globalAlpha = 1.0;
 
   // 3. Vnútorné architektonické šrafovanie vnútri klinu
   if (texMode === 'hatch' && texStr > 0.02) {
     ctx.save();
+    const hbClip = halfBaseNominal;
+    ctx.beginPath();
+    ctx.moveTo(ax, ay);
+    ctx.lineTo(bx + nx * hbClip, by + ny * hbClip);
+    ctx.lineTo(bx - nx * hbClip, by - ny * hbClip);
+    ctx.closePath();
     ctx.clip();
+
     const spacing = Math.max(2.5 * scaleF, lerp(18, 4.2, texStr) * scaleF);
     const count = Math.min(180, Math.floor(L / spacing));
     ctx.lineWidth = Math.max(0.5, 0.65 * scaleF);
-
-    const hatchGrad = ctx.createLinearGradient(gx0, gy0, gx1, gy1);
-    const hAlpha = clamp(baseAlpha * (0.9 + texStr * 1.4), 0.03, 0.85);
-    hatchGrad.addColorStop(0, `rgba(${r},${g},${b},${hAlpha.toFixed(4)})`);
-    hatchGrad.addColorStop(0.6, `rgba(${r},${g},${b},${(hAlpha * 0.35).toFixed(4)})`);
-    hatchGrad.addColorStop(1, `rgba(${r},${g},${b},0)`);
-    ctx.strokeStyle = hatchGrad;
+    ctx.strokeStyle = normGrad;
+    ctx.globalAlpha = clamp(baseAlpha * (0.9 + texStr * 1.4), 0.03, 0.85);
 
     ctx.beginPath();
     for (let h = 1; h <= count; h++) {
       const dH = h * spacing;
       const frac = dH / Math.max(1, L);
-      const wH = halfBase * frac;
+      const wH = hbClip * frac;
       const hx = ax + ux * dH;
       const hy = ay + uy * dH;
       ctx.moveTo(hx + nx * wH, hy + ny * wH);
@@ -269,16 +406,16 @@ function drawSingleWedge(ctx, pt, target, gp, layerParams, stops, enabledStops, 
     ctx.restore();
   }
 
-  // 4. Obrysové hairline lúče (ostré architektonické ramená kužeľa)
-  const hairStr = clamp((gp.hairlineStrength ?? 35) / 100, 0, 1);
+  // 4. Voliteľné obrysové hairline lúče (pri 0 % vypnuté, aby zostal čisto mäkký okraj)
+  const hairStr = clamp((gp.hairlineStrength ?? 0) / 100, 0, 1);
   if (hairStr > 0.01) {
-    const hGrad = ctx.createLinearGradient(gx0, gy0, gx1, gy1);
-    const ha0 = clamp(hairStr * 0.88, 0.02, 0.95);
-    hGrad.addColorStop(0, `rgba(${r},${g},${b},${ha0.toFixed(4)})`);
-    hGrad.addColorStop(0.55, `rgba(${r},${g},${b},${(ha0 * Math.pow(0.45, falloff * 0.7)).toFixed(4)})`);
-    hGrad.addColorStop(1, `rgba(${r},${g},${b},0)`);
+    const bLx = bx + nx * halfBaseNominal;
+    const bLy = by + ny * halfBaseNominal;
+    const bRx = bx - nx * halfBaseNominal;
+    const bRy = by - ny * halfBaseNominal;
 
-    ctx.strokeStyle = hGrad;
+    ctx.strokeStyle = normGrad;
+    ctx.globalAlpha = clamp(hairStr * 0.88, 0.02, 0.95);
     ctx.lineWidth = Math.max(0.4, (gp.hairlineWidth ?? 0.75) * scaleF);
     ctx.lineCap = 'round';
     ctx.beginPath();
@@ -289,13 +426,10 @@ function drawSingleWedge(ctx, pt, target, gp, layerParams, stops, enabledStops, 
     ctx.stroke();
   }
 
-  // 5. Voliteľná vodiaca os P_i -> T
+  // 5. Voliteľná vodiaca os lúča
   if (gp.showCenterAxis) {
-    const aGrad = ctx.createLinearGradient(gx0, gy0, gx1, gy1);
-    const aa = clamp(Math.max(0.18, hairStr * 0.5), 0.1, 0.65);
-    aGrad.addColorStop(0, `rgba(${r},${g},${b},${aa.toFixed(4)})`);
-    aGrad.addColorStop(1, `rgba(${r},${g},${b},0)`);
-    ctx.strokeStyle = aGrad;
+    ctx.strokeStyle = normGrad;
+    ctx.globalAlpha = clamp(Math.max(0.18, hairStr * 0.5), 0.1, 0.65);
     ctx.lineWidth = Math.max(0.35, 0.45 * scaleF);
     ctx.setLineDash([3 * scaleF, 4 * scaleF]);
     ctx.beginPath();
@@ -322,7 +456,7 @@ function applyTonerGrainToCanvas(ctx, W, H, scaleF, strength) {
       const j = rowOff + x * 4;
       const a = data[j + 3];
       if (a < 3) continue;
-      const g = posterCrispGrain(x, y, invScaleF); // [-0.5..0.5]
+      const g = posterCrispGrain(x, y, invScaleF);
       const modA = clamp(1 + g * amp * 1.45, 0.15, 1.35);
       data[j + 3] = clamp(Math.round(a * modA), 0, 255);
       const lum = g * strength * 22;
@@ -335,8 +469,7 @@ function applyTonerGrainToCanvas(ctx, W, H, scaleF, strength) {
 }
 
 /**
- * Synchrónny render celej (alebo čiastočnej) vrstvy Zorný kužeľ na plátno (W × H).
- * Vhodné pre náhľad 60fps aj živé ťahanie cieľa T na plátne.
+ * Synchrónny render vrstvy Zorný kužeľ na plátno (W × H).
  */
 export function renderGazeLayerToCanvas(layer, points, W, H, scaleF, {
   progressFrac = 1.0,
@@ -361,6 +494,9 @@ export function renderGazeLayerToCanvas(layer, points, W, H, scaleF, {
   const stops = resolvePaletteStops(p);
   const enabledStops = p.enabledStops || [true, true, true, true];
   const indices = buildGazeSampleIndices(points, gp.sampleStep, progressFrac);
+  const baseAlpha = clamp((gp.wedgeOpacity ?? 16) / 100, 0.01, 0.95);
+  const blend = gp.wedgeBlend || 'screen';
+  const feather = buildFeatherProfile(gp.edgeSoftness, baseAlpha, blend);
 
   let sliceCvs = null;
   let sliceCtx = null;
@@ -372,9 +508,9 @@ export function renderGazeLayerToCanvas(layer, points, W, H, scaleF, {
   }
 
   ctx.save();
-  ctx.globalCompositeOperation = gp.wedgeBlend || 'screen';
+  ctx.globalCompositeOperation = blend;
   for (let k = 0; k < indices.length; k++) {
-    drawSingleWedge(ctx, points[indices[k]], target, gp, p, stops, enabledStops, scaleF, underlayCanvas, sliceCvs, sliceCtx);
+    drawSingleWedge(ctx, points, indices[k], target, W, H, gp, stops, enabledStops, scaleF, feather, underlayCanvas, sliceCvs, sliceCtx);
   }
   ctx.restore();
 
@@ -412,6 +548,9 @@ export function renderGazeLayerAsync(layer, points, W, H, scaleF, {
     const stops = resolvePaletteStops(p);
     const enabledStops = p.enabledStops || [true, true, true, true];
     const indices = buildGazeSampleIndices(points, gp.sampleStep, progressFrac);
+    const baseAlpha = clamp((gp.wedgeOpacity ?? 16) / 100, 0.01, 0.95);
+    const blend = gp.wedgeBlend || 'screen';
+    const feather = buildFeatherProfile(gp.edgeSoftness, baseAlpha, blend);
 
     let sliceCvs = null;
     let sliceCtx = null;
@@ -432,9 +571,9 @@ export function renderGazeLayerAsync(layer, points, W, H, scaleF, {
       }
       const t0 = performance.now();
       ctx.save();
-      ctx.globalCompositeOperation = gp.wedgeBlend || 'screen';
+      ctx.globalCompositeOperation = blend;
       while (cursor < indices.length && performance.now() - t0 < 22) {
-        drawSingleWedge(ctx, points[indices[cursor]], target, gp, p, stops, enabledStops, scaleF, underlayCanvas, sliceCvs, sliceCtx);
+        drawSingleWedge(ctx, points, indices[cursor], target, W, H, gp, stops, enabledStops, scaleF, feather, underlayCanvas, sliceCvs, sliceCtx);
         cursor += 1;
       }
       ctx.restore();
@@ -464,7 +603,6 @@ export function drawGazeTargetReticle(ctx, W, H, target, isPickMode = false, act
 
   ctx.save();
 
-  // Jemná pomocná spojnica od aktuálneho bodu trasy k cieľu T počas prehrávania
   if (activePt) {
     ctx.strokeStyle = 'rgba(249, 115, 22, 0.35)';
     ctx.lineWidth = Math.max(1, 1.1 * unit);
@@ -476,7 +614,6 @@ export function drawGazeTargetReticle(ctx, W, H, target, isPickMode = false, act
     ctx.setLineDash([]);
   }
 
-  // Vonkajší krúžok a kríž
   ctx.strokeStyle = isPickMode ? 'rgba(251, 146, 60, 0.98)' : 'rgba(249, 115, 22, 0.85)';
   ctx.lineWidth = Math.max(1.2, (isPickMode ? 1.8 : 1.35) * unit);
 
@@ -495,13 +632,11 @@ export function drawGazeTargetReticle(ctx, W, H, target, isPickMode = false, act
   ctx.lineTo(target.x, target.y + arm);
   ctx.stroke();
 
-  // Stredová bodka
   ctx.fillStyle = '#f97316';
   ctx.beginPath();
   ctx.arc(target.x, target.y, 2.4 * unit, 0, Math.PI * 2);
   ctx.fill();
 
-  // Popisok T (cieľ)
   ctx.font = `600 ${Math.round(10 * unit)}px "JetBrains Mono", monospace`;
   ctx.fillStyle = 'rgba(249, 115, 22, 0.95)';
   ctx.textBaseline = 'bottom';
@@ -513,8 +648,8 @@ export function drawGazeTargetReticle(ctx, W, H, target, isPickMode = false, act
 
 export const gazeLayerPlugin = {
   id: 'gaze',
-  name: 'Zorný kužeľ (Harbor Gaze)',
-  description: 'Tunelové videnie smerom k pevnému cieľu — šírka klinu podľa rýchlosti',
+  name: 'Zorný kužeľ (Harbor / Forward Gaze)',
+  description: 'Mäkké zorné pole na cieľ T alebo po trase — zúženie pri brzdení',
   order: 38,
   params: [],
   renderToCanvas: renderGazeLayerToCanvas

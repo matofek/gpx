@@ -3,8 +3,8 @@
  * ========================================================================== */
 
 import { bus, EVENTS } from './events.js';
-import { createId, deepClone, DEFAULT_PALETTES, rgbToHex } from './utils.js?v=2.5.1';
-import { getDefaultGazeParams } from '../modules/layers/gaze-layer.js?v=2.5.1';
+import { createId, deepClone, DEFAULT_PALETTES, rgbToHex } from './utils.js?v=2.6';
+import { getDefaultGazeParams } from '../modules/layers/gaze-layer.js?v=2.6';
 
 export const BLEND_MODES = [
   { value: 'source-over', label: 'Normálny (source-over)' },

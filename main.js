@@ -2,15 +2,15 @@
  * ŠTRBINA // GPX v2 — Hlavný modul aplikácie (Zero-Build ES Moduly)
  * ========================================================================== */
 
-import { ASPECTS, DEFAULT_PALETTES, clamp, lerp, rgbToHex, debounce, slugify } from './core/utils.js?v=2.5.1';
+import { ASPECTS, DEFAULT_PALETTES, clamp, lerp, rgbToHex, debounce, slugify } from './core/utils.js?v=2.6';
 import { bus, EVENTS } from './core/events.js';
 import { registry } from './core/registry.js';
 import { saveStoredTracks, loadStoredTracks, clearStoredTracks, savePrefs, loadPrefs } from './core/persistence.js';
-import { gpxStore, parseGpxXml, buildFullTrack } from './core/gpx-store.js?v=2.5.1';
-import { layerStack, BLEND_MODES, LAYER_TYPE_META } from './core/layer-stack.js?v=2.5.1';
-import { stepSlitSimulation, updateBladeEdgeMask } from './core/slit-engine.js?v=2.5.1';
+import { gpxStore, parseGpxXml, buildFullTrack } from './core/gpx-store.js?v=2.6';
+import { layerStack, BLEND_MODES, LAYER_TYPE_META } from './core/layer-stack.js?v=2.6';
+import { stepSlitSimulation, updateBladeEdgeMask } from './core/slit-engine.js?v=2.6';
 import { getScannerMaxCursor } from './core/slit-geometry.js';
-import { Compositor, getExportDimensions } from './core/compositor.js?v=2.5.1';
+import { Compositor, getExportDimensions } from './core/compositor.js?v=2.6';
 import { buildSchemaControls } from './core/ui-builder.js';
 
 import { register as regImpasto } from './modules/brushes/impasto.js';
@@ -18,16 +18,16 @@ import { register as regStretch } from './modules/brushes/stretch.js';
 import { register as regToner } from './modules/brushes/toner.js';
 import { register as regMagnet } from './modules/brushes/magnet.js';
 import { register as regWetInk } from './modules/brushes/wet-ink.js';
-import { register as regIves } from './modules/brushes/ives-fragment.js?v=2.5.1';
-import { register as regRadialToner } from './modules/brushes/radial-toner.js?v=2.5.1';
-import { register as regAngledLinear } from './modules/scanners/angled-linear.js?v=2.5.1';
+import { register as regIves } from './modules/brushes/ives-fragment.js?v=2.6';
+import { register as regRadialToner } from './modules/brushes/radial-toner.js?v=2.6';
+import { register as regAngledLinear } from './modules/scanners/angled-linear.js?v=2.6';
 import { register as regNormalArc } from './modules/scanners/normal-arc.js';
 import { register as regTerrain, terrainLayerPlugin } from './modules/layers/terrain-layer.js';
 import { register as regBleed, bleedLayerPlugin } from './modules/layers/bleed-layer.js';
 import {
-  register as regGaze, getDefaultGazeParams,
+  register as regGaze, getDefaultGazeParams, computeGazeAngleDeg,
   resolveGazeTarget, canvasPointToTargetOffset
-} from './modules/layers/gaze-layer.js?v=2.5.1';
+} from './modules/layers/gaze-layer.js?v=2.6';
 
 regImpasto(registry); regStretch(registry); regToner(registry);
 regMagnet(registry); regWetInk(registry);
@@ -139,8 +139,7 @@ function syncHudFromActiveSlit() {
       app.live.km = Math.max(0, (pt.distM - track.activeCropped.startM) / 1000);
       app.live.speed = pt.speed; app.live.grade = pt.grade;
       app.live.ele = pt.eleSmooth; app.live.hr = pt.hr;
-      const tSlow = Math.pow(clamp(1 - (pt.nSpeed ?? 0.5), 0, 1), gp.angleCurve ?? 1.2);
-      app.live.retPct = Math.round(lerp(gp.minAngle ?? 6, gp.maxAngle ?? 72, tSlow));
+      app.live.retPct = Math.round(computeGazeAngleDeg(pt, gp));
     } else {
       app.live.km = 0;
       app.live.retPct = gp.minAngle ?? 6;
@@ -761,49 +760,80 @@ function renderGazeInspector(layer, rebuildThis) {
     }
   };
 
+  const isForwardOnly = gp.directionMode === 'track-forward';
+  const usesLookAhead = gp.directionMode === 'track-forward' || gp.directionMode === 'hybrid';
+
+  // Sekcia A: Smer pohľadu & Cieľový bod T
   const secT = document.createElement('div');
   secT.className = 'section';
   secT.innerHTML = `
     <div class="section-head">
-      <span class="section-title">Cieľový bod T (Harbor Gaze)</span>
-      <button id="btnResetGazeTarget" class="sm" title="Vrátiť cieľ na kotviaci bod">↺ Reset T</button>
+      <span class="section-title">Smer pohľadu &amp; Cieľ T</span>
+      <button id="btnResetGazeTarget" class="sm ${isForwardOnly ? 'hidden' : ''}" title="Vrátiť cieľ na kotviaci bod">↺ Reset T</button>
     </div>
     <div class="control-group">
       <label class="control-label" style="display:block; margin-bottom:4px;">GPX trasa</label>
       <select id="gazeTrackSel">${buildTrackSelectorHtml(p.trackId)}</select>
     </div>
     <div class="control-group">
-      <label class="control-label" style="display:block; margin-bottom:4px;">Východiskové ukotvenie cieľa T</label>
-      <select id="gazeAnchorSel">
-        <option value="track-end" ${gp.targetAnchor === 'track-end' ? 'selected' : ''}>Koniec GPX trasy (prístav / cieľ)</option>
-        <option value="lowest-point" ${gp.targetAnchor === 'lowest-point' ? 'selected' : ''}>Najnižší výškový bod zjazdu</option>
-        <option value="canvas-center" ${gp.targetAnchor === 'canvas-center' ? 'selected' : ''}>Stred plátna</option>
+      <label class="control-label" style="display:block; margin-bottom:4px;">Kam smeruje zorné pole</label>
+      <select id="gazeDirModeSel">
+        <option value="target" ${gp.directionMode === 'target' ? 'selected' : ''}>K cieľu T (Harbor Gaze)</option>
+        <option value="track-forward" ${gp.directionMode === 'track-forward' ? 'selected' : ''}>Priamo po trase (smer jazdy)</option>
+        <option value="hybrid" ${gp.directionMode === 'hybrid' ? 'selected' : ''}>Kombinovaný (po trase → plynulo k cieľu T)</option>
       </select>
     </div>
-    <div class="offset-grid">
-      <div>
-        <div class="control-row"><label class="control-label">Pozícia cieľa X</label><span class="control-val" id="gazeOffXVal">${gp.targetOffsetX > 0 ? '+' : ''}${gp.targetOffsetX}%</span></div>
-        <input type="range" id="gazeOffX" min="-100" max="100" step="0.5" value="${gp.targetOffsetX}" />
-      </div>
-      <div>
-        <div class="control-row"><label class="control-label">Pozícia cieľa Y</label><span class="control-val" id="gazeOffYVal">${gp.targetOffsetY > 0 ? '+' : ''}${gp.targetOffsetY}%</span></div>
-        <input type="range" id="gazeOffY" min="-100" max="100" step="0.5" value="${gp.targetOffsetY}" />
-      </div>
+
+    <div class="control-group ${usesLookAhead ? '' : 'hidden'}" id="gazeLookAheadWrap">
+      <div class="control-row"><label class="control-label">Výhľad dopredu po trase</label><span class="control-val" id="gazeLookAheadVal">${gp.lookAhead ?? 6} b.</span></div>
+      <input type="range" id="gazeLookAhead" min="0" max="30" step="1" value="${gp.lookAhead ?? 6}" />
     </div>
-    <button id="btnPickGazeTarget" class="${app.isPickingGazeTarget ? 'active' : ''}" style="width:100%; margin-top:8px;">
-      ${app.isPickingGazeTarget ? '⌖ Klikni / ťahaj cieľ na plátne (ESC)' : '⌖ Vybrať cieľ kliknutím na plátno'}
-    </button>
-    <div class="control-group control-divider">
-      <label class="control-label" style="display:block; margin-bottom:4px;">Orientácia zorného klinu</label>
-      <select id="gazeApexMode">
-        <option value="rider-to-target" ${gp.apexMode !== 'target-to-rider' ? 'selected' : ''}>Špička v bode GPX → rozširuje sa k cieľu T</option>
-        <option value="target-to-rider" ${gp.apexMode === 'target-to-rider' ? 'selected' : ''}>Špička v cieli T → základňa sleduje jazdca</option>
-      </select>
+
+    <div id="gazeTargetControls" class="${isForwardOnly ? 'hidden' : ''}">
+      <div class="control-group control-divider">
+        <label class="control-label" style="display:block; margin-bottom:4px;">Východiskové ukotvenie cieľa T</label>
+        <select id="gazeAnchorSel">
+          <option value="track-end" ${gp.targetAnchor === 'track-end' ? 'selected' : ''}>Koniec GPX trasy (prístav / cieľ)</option>
+          <option value="lowest-point" ${gp.targetAnchor === 'lowest-point' ? 'selected' : ''}>Najnižší výškový bod zjazdu</option>
+          <option value="canvas-center" ${gp.targetAnchor === 'canvas-center' ? 'selected' : ''}>Stred plátna</option>
+        </select>
+      </div>
+      <div class="offset-grid">
+        <div>
+          <div class="control-row"><label class="control-label">Pozícia cieľa X</label><span class="control-val" id="gazeOffXVal">${gp.targetOffsetX > 0 ? '+' : ''}${gp.targetOffsetX}%</span></div>
+          <input type="range" id="gazeOffX" min="-100" max="100" step="0.5" value="${gp.targetOffsetX}" />
+        </div>
+        <div>
+          <div class="control-row"><label class="control-label">Pozícia cieľa Y</label><span class="control-val" id="gazeOffYVal">${gp.targetOffsetY > 0 ? '+' : ''}${gp.targetOffsetY}%</span></div>
+          <input type="range" id="gazeOffY" min="-100" max="100" step="0.5" value="${gp.targetOffsetY}" />
+        </div>
+      </div>
+      <button id="btnPickGazeTarget" class="${app.isPickingGazeTarget ? 'active' : ''}" style="width:100%; margin-top:8px;">
+        ${app.isPickingGazeTarget ? '⌖ Klikni / ťahaj cieľ na plátne (ESC)' : '⌖ Vybrať cieľ kliknutím na plátno'}
+      </button>
+      <div class="control-group control-divider ${gp.directionMode === 'target' ? '' : 'hidden'}" id="gazeApexWrap">
+        <label class="control-label" style="display:block; margin-bottom:4px;">Orientácia zorného klinu</label>
+        <select id="gazeApexMode">
+          <option value="rider-to-target" ${gp.apexMode !== 'target-to-rider' ? 'selected' : ''}>Špička v bode GPX → rozširuje sa k cieľu T</option>
+          <option value="target-to-rider" ${gp.apexMode === 'target-to-rider' ? 'selected' : ''}>Špička v cieli T → základňa sleduje jazdca</option>
+        </select>
+      </div>
     </div>
   `;
   el.layerInspector.appendChild(secT);
 
   secT.querySelector('#gazeTrackSel').addEventListener('change', (e) => { p.trackId = e.target.value || null; rebuildThis(); });
+  secT.querySelector('#gazeDirModeSel').addEventListener('change', (e) => {
+    gp.directionMode = e.target.value;
+    if (gp.directionMode === 'track-forward' && app.isPickingGazeTarget) setGazePickMode(false);
+    renderLayerInspector();
+    liveRedrawGaze(false);
+  });
+  secT.querySelector('#gazeLookAhead').addEventListener('input', (e) => {
+    gp.lookAhead = +e.target.value;
+    secT.querySelector('#gazeLookAheadVal').textContent = `${gp.lookAhead} b.`;
+    liveRedrawGaze(false);
+  });
   secT.querySelector('#gazeAnchorSel').addEventListener('change', (e) => {
     gp.targetAnchor = e.target.value; gp.targetOffsetX = 0; gp.targetOffsetY = 0;
     renderLayerInspector(); liveRedrawGaze(false);
@@ -828,20 +858,30 @@ function renderGazeInspector(layer, rebuildThis) {
   });
   secT.querySelector('#gazeApexMode').addEventListener('change', (e) => { gp.apexMode = e.target.value; liveRedrawGaze(false); });
 
+  // Sekcia B: Sústredenie pri brzdení / Tunelové videnie & Geometria
   const secG = document.createElement('div');
   secG.className = 'section';
   secG.innerHTML = `
-    <div class="section-head"><span class="section-title">Tunelové videnie &amp; Geometria</span></div>
+    <div class="section-head"><span class="section-title">Šírka zorného poľa &amp; Geometria</span></div>
     <div class="control-group">
-      <div class="control-row"><label class="control-label">Min uhol (° — rýchle rovinky)</label><span class="control-val" id="gazeMinAngVal">${gp.minAngle}°</span></div>
+      <label class="control-label" style="display:block; margin-bottom:4px;">Šírku kužeľa (uhol α) riadi</label>
+      <select id="gazeAngleDriver">
+        <option value="braking-narrow" ${(gp.angleDriver || 'braking-narrow') === 'braking-narrow' ? 'selected' : ''}>Brzdenie &amp; zákruta zužujú kužeľ (sústredenie)</option>
+        <option value="braking-pure" ${gp.angleDriver === 'braking-pure' ? 'selected' : ''}>Iba brzdenie Δv zužuje kužeľ</option>
+        <option value="speed-tunnel" ${gp.angleDriver === 'speed-tunnel' ? 'selected' : ''}>Vysoká rýchlosť zužuje kužeľ (tunelové videnie)</option>
+        <option value="slow-narrow" ${gp.angleDriver === 'slow-narrow' ? 'selected' : ''}>Nízka rýchlosť zužuje kužeľ</option>
+      </select>
+    </div>
+    <div class="control-group">
+      <div class="control-row"><label class="control-label">Min uhol (° — zúžené sústredenie)</label><span class="control-val" id="gazeMinAngVal">${gp.minAngle}°</span></div>
       <input type="range" id="gazeMinAng" min="1" max="45" step="1" value="${gp.minAngle}" />
     </div>
     <div class="control-group">
-      <div class="control-row"><label class="control-label">Max uhol (° — pomalé vracačky)</label><span class="control-val" id="gazeMaxAngVal">${gp.maxAngle}°</span></div>
+      <div class="control-row"><label class="control-label">Max uhol (° — otvorené zorné pole)</label><span class="control-val" id="gazeMaxAngVal">${gp.maxAngle}°</span></div>
       <input type="range" id="gazeMaxAng" min="10" max="140" step="1" value="${gp.maxAngle}" />
     </div>
     <div class="control-group">
-      <div class="control-row"><label class="control-label">Dĺžka / dosah lúča (% vzdialenosti k T)</label><span class="control-val" id="gazeReachVal">${gp.rayReach}%</span></div>
+      <div class="control-row"><label class="control-label">Dĺžka / dosah lúča</label><span class="control-val" id="gazeReachVal">${gp.rayReach}%</span></div>
       <input type="range" id="gazeReach" min="10" max="180" step="2" value="${gp.rayReach}" />
     </div>
     <div class="control-group">
@@ -849,12 +889,13 @@ function renderGazeInspector(layer, rebuildThis) {
       <input type="range" id="gazeStep" min="1" max="30" step="1" value="${gp.sampleStep}" />
     </div>
     <div class="control-group">
-      <div class="control-row"><label class="control-label">Odozva tunelového zúženia</label><span class="control-val" id="gazeCurveVal">${Number(gp.angleCurve).toFixed(2)}×</span></div>
+      <div class="control-row"><label class="control-label">Odozva zúženia</label><span class="control-val" id="gazeCurveVal">${Number(gp.angleCurve).toFixed(2)}×</span></div>
       <input type="range" id="gazeCurve" min="0.4" max="3.0" step="0.05" value="${gp.angleCurve}" />
     </div>
   `;
   el.layerInspector.appendChild(secG);
 
+  secG.querySelector('#gazeAngleDriver').addEventListener('change', (e) => { gp.angleDriver = e.target.value; liveRedrawGaze(false); });
   secG.querySelector('#gazeMinAng').addEventListener('input', (e) => {
     gp.minAngle = +e.target.value;
     if (gp.maxAngle < gp.minAngle) { gp.maxAngle = gp.minAngle; secG.querySelector('#gazeMaxAng').value = gp.maxAngle; secG.querySelector('#gazeMaxAngVal').textContent = `${gp.maxAngle}°`; }
@@ -871,10 +912,15 @@ function renderGazeInspector(layer, rebuildThis) {
   secG.querySelector('#gazeStep').addEventListener('input', (e) => { gp.sampleStep = +e.target.value; secG.querySelector('#gazeStepVal').textContent = `${gp.sampleStep}`; liveRedrawGaze(false); });
   secG.querySelector('#gazeCurve').addEventListener('input', (e) => { gp.angleCurve = +e.target.value; secG.querySelector('#gazeCurveVal').textContent = `${gp.angleCurve.toFixed(2)}×`; liveRedrawGaze(false); });
 
+  // Sekcia C: Mäkké rozmazanie okrajov, akumulácia & podklad
   const secV = document.createElement('div');
   secV.className = 'section';
   secV.innerHTML = `
-    <div class="section-head"><span class="section-title">Vykreslenie, Hairlines &amp; Podklad</span></div>
+    <div class="section-head"><span class="section-title">Rozmazanie okrajov, Hairlines &amp; Podklad</span></div>
+    <div class="control-group">
+      <div class="control-row"><label class="control-label">Rozmazanie okrajov kužeľa</label><span class="control-val" id="gazeEdgeSoftVal">${gp.edgeSoftness ?? 75}%</span></div>
+      <input type="range" id="gazeEdgeSoft" min="0" max="100" step="2" value="${gp.edgeSoftness ?? 75}" />
+    </div>
     <div class="control-group">
       <div class="control-row"><label class="control-label">Krytie jedného lúča (akumulácia)</label><span class="control-val" id="gazeWedgeOpVal">${gp.wedgeOpacity}%</span></div>
       <input type="range" id="gazeWedgeOp" min="2" max="65" step="1" value="${gp.wedgeOpacity}" />
@@ -895,7 +941,7 @@ function renderGazeInspector(layer, rebuildThis) {
     <div class="control-group control-divider">
       <label class="control-label" style="display:block; margin-bottom:4px;">Štruktúra &amp; interakcia s podkladom</label>
       <select id="gazeTexMode">
-        <option value="clean" ${gp.textureMode === 'clean' ? 'selected' : ''}>Čistý axiálny gradient</option>
+        <option value="clean" ${gp.textureMode === 'clean' ? 'selected' : ''}>Čistý mäkký kužeľ</option>
         <option value="slit-wedge" ${gp.textureMode === 'slit-wedge' ? 'selected' : ''}>Slit-Wedge (rez a prenos podkladu do klinu)</option>
         <option value="hatch" ${gp.textureMode === 'hatch' ? 'selected' : ''}>Architektonické šrafovanie vnútri klinu</option>
         <option value="toner-grain" ${gp.textureMode === 'toner-grain' ? 'selected' : ''}>Tonerové mikrozrno (riso)</option>
@@ -906,17 +952,18 @@ function renderGazeInspector(layer, rebuildThis) {
       <input type="range" id="gazeTexStr" min="0" max="100" step="2" value="${gp.textureStrength}" />
     </div>
     <div class="control-group control-divider">
-      <div class="control-row"><label class="control-label">Sila obrysovej linky (Hairline)</label><span class="control-val" id="gazeHairStrVal">${gp.hairlineStrength}%</span></div>
-      <input type="range" id="gazeHairStr" min="0" max="100" step="2" value="${gp.hairlineStrength}" />
+      <div class="control-row"><label class="control-label">Sila obrysovej linky (Hairline)</label><span class="control-val" id="gazeHairStrVal">${gp.hairlineStrength ?? 0}%</span></div>
+      <input type="range" id="gazeHairStr" min="0" max="100" step="2" value="${gp.hairlineStrength ?? 0}" />
     </div>
     <div class="control-group">
       <div class="control-row"><label class="control-label">Hrúbka obrysovej linky</label><span class="control-val" id="gazeHairWVal">${gp.hairlineWidth} px</span></div>
       <input type="range" id="gazeHairW" min="0.25" max="3.0" step="0.05" value="${gp.hairlineWidth}" />
     </div>
-    <label class="check-row"><input type="checkbox" id="gazeCenterAxis" ${gp.showCenterAxis ? 'checked' : ''} />Vodiaca os lúča (Pᵢ → T)</label>
+    <label class="check-row"><input type="checkbox" id="gazeCenterAxis" ${gp.showCenterAxis ? 'checked' : ''} />Vodiaca os lúča</label>
   `;
   el.layerInspector.appendChild(secV);
 
+  secV.querySelector('#gazeEdgeSoft').addEventListener('input', (e) => { gp.edgeSoftness = +e.target.value; secV.querySelector('#gazeEdgeSoftVal').textContent = `${gp.edgeSoftness}%`; liveRedrawGaze(false); });
   secV.querySelector('#gazeWedgeOp').addEventListener('input', (e) => { gp.wedgeOpacity = +e.target.value; secV.querySelector('#gazeWedgeOpVal').textContent = `${gp.wedgeOpacity}%`; liveRedrawGaze(false); });
   secV.querySelector('#gazeFalloff').addEventListener('input', (e) => { gp.falloff = +e.target.value; secV.querySelector('#gazeFalloffVal').textContent = gp.falloff.toFixed(2); liveRedrawGaze(false); });
   secV.querySelector('#gazeWedgeBlend').addEventListener('change', (e) => { gp.wedgeBlend = e.target.value; liveRedrawGaze(false); });
@@ -1483,6 +1530,9 @@ function handleJsonLoad(file) {
       showToast(`Chyba JSON: ${err.message}`);
     }
   };
+  reader.onerror = () => {
+    showToast(`Súbor ${file.name} sa nepodarilo prečítať (skontroluj, či je stiahnutý z iCloudu na disk).`);
+  };
   reader.readAsText(file);
 }
 
@@ -1802,7 +1852,7 @@ function bindEvents() {
     if (e.target.closest('.zoom-controls') || e.target.closest('.render-overlay')) return;
 
     const { layer, entry } = getActiveSlitPair();
-    if (layer && layer.visible && entry && entry.isGaze) {
+    if (layer && layer.visible && entry && entry.isGaze && layer.params?.gazeParams?.directionMode !== 'track-forward') {
       let grabTarget = app.isPickingGazeTarget;
       if (!grabTarget && compositor.showReticle) {
         const cPt = clientToCanvasCoords(e.clientX, e.clientY);
