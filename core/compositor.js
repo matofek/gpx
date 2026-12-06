@@ -8,16 +8,16 @@
 import {
   ASPECTS, DEFAULT_PALETTES, clamp, hexToRgb, isDarkColor,
   sampleColorStops, getPointMetricNorm, fastNoise, slugify
-} from './utils.js';
+} from './utils.js?v=2.5.1';
 import { registry } from './registry.js';
-import { createSlitSimulation, stepSlitSimulation } from './slit-engine.js';
+import { createSlitSimulation, stepSlitSimulation } from './slit-engine.js?v=2.5.1';
 import { getScannerMaxCursor } from './slit-geometry.js';
 import { renderTerrainLayerToCanvas } from '../modules/layers/terrain-layer.js';
 import { renderBleedLayerToCanvas } from '../modules/layers/bleed-layer.js';
 import {
   renderGazeLayerToCanvas, renderGazeLayerAsync,
   drawGazeTargetReticle, resolveGazeTarget
-} from '../modules/layers/gaze-layer.js?v=2.5';
+} from '../modules/layers/gaze-layer.js?v=2.5.1';
 
 const imageCache = new Map();
 
@@ -253,7 +253,7 @@ export function getExportDimensions(aspectKey, exportPreset) {
 function runSlitInWorkerOrFallback(job, onProgress, isCancelled) {
   return new Promise((resolve, reject) => {
     let worker = null;
-    try { worker = new Worker(new URL('./export-worker.js?v=2.5', import.meta.url), { type: 'module' }); }
+    try { worker = new Worker(new URL('./export-worker.js?v=2.5.1', import.meta.url), { type: 'module' }); }
     catch (_err) { worker = null; }
 
     if (worker) {

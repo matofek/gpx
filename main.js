@@ -2,15 +2,15 @@
  * ŠTRBINA // GPX v2 — Hlavný modul aplikácie (Zero-Build ES Moduly)
  * ========================================================================== */
 
-import { ASPECTS, DEFAULT_PALETTES, clamp, lerp, rgbToHex, debounce, slugify } from './core/utils.js?v=2.5';
+import { ASPECTS, DEFAULT_PALETTES, clamp, lerp, rgbToHex, debounce, slugify } from './core/utils.js?v=2.5.1';
 import { bus, EVENTS } from './core/events.js';
 import { registry } from './core/registry.js';
 import { saveStoredTracks, loadStoredTracks, clearStoredTracks, savePrefs, loadPrefs } from './core/persistence.js';
-import { gpxStore, parseGpxXml, buildFullTrack } from './core/gpx-store.js?v=2.5';
-import { layerStack, BLEND_MODES, LAYER_TYPE_META } from './core/layer-stack.js?v=2.5';
-import { stepSlitSimulation, updateBladeEdgeMask } from './core/slit-engine.js?v=2.5';
+import { gpxStore, parseGpxXml, buildFullTrack } from './core/gpx-store.js?v=2.5.1';
+import { layerStack, BLEND_MODES, LAYER_TYPE_META } from './core/layer-stack.js?v=2.5.1';
+import { stepSlitSimulation, updateBladeEdgeMask } from './core/slit-engine.js?v=2.5.1';
 import { getScannerMaxCursor } from './core/slit-geometry.js';
-import { Compositor, getExportDimensions } from './core/compositor.js?v=2.5';
+import { Compositor, getExportDimensions } from './core/compositor.js?v=2.5.1';
 import { buildSchemaControls } from './core/ui-builder.js';
 
 import { register as regImpasto } from './modules/brushes/impasto.js';
@@ -18,16 +18,16 @@ import { register as regStretch } from './modules/brushes/stretch.js';
 import { register as regToner } from './modules/brushes/toner.js';
 import { register as regMagnet } from './modules/brushes/magnet.js';
 import { register as regWetInk } from './modules/brushes/wet-ink.js';
-import { register as regIves } from './modules/brushes/ives-fragment.js?v=2.5';
-import { register as regRadialToner } from './modules/brushes/radial-toner.js?v=2.5';
-import { register as regAngledLinear } from './modules/scanners/angled-linear.js?v=2.5';
+import { register as regIves } from './modules/brushes/ives-fragment.js?v=2.5.1';
+import { register as regRadialToner } from './modules/brushes/radial-toner.js?v=2.5.1';
+import { register as regAngledLinear } from './modules/scanners/angled-linear.js?v=2.5.1';
 import { register as regNormalArc } from './modules/scanners/normal-arc.js';
 import { register as regTerrain, terrainLayerPlugin } from './modules/layers/terrain-layer.js';
 import { register as regBleed, bleedLayerPlugin } from './modules/layers/bleed-layer.js';
 import {
   register as regGaze, getDefaultGazeParams,
   resolveGazeTarget, canvasPointToTargetOffset
-} from './modules/layers/gaze-layer.js?v=2.5';
+} from './modules/layers/gaze-layer.js?v=2.5.1';
 
 regImpasto(registry); regStretch(registry); regToner(registry);
 regMagnet(registry); regWetInk(registry);
@@ -296,7 +296,6 @@ async function rebuildAllLayers({ runSliceIfEnabled = false } = {}) {
   compositor.invalidateAll();
   await compositor.ensureAllLayersReady((msg) => { if (msg) el.hudStatus.textContent = msg; });
 
-  // Všetky viditeľné vrstvy v režime Zorný kužeľ vyrenderujeme hneď (vektorovo za pár ms)
   for (const lyr of layerStack.getAll()) {
     if (lyr.type === 'slit' && lyr.params?.slitMode === 'gaze' && lyr.visible) {
       const ge = compositor.getSlitEntry(lyr.id);
@@ -655,6 +654,456 @@ function hydrateSlitParams(layer) {
 function renderPaletteSectionForSlitLayer(layer, rebuildThis) {
   const p = layer.params;
   const isGaze = p.slitMode === 'gaze';
+  const sec3 = document.createElement('div');
+  sec3.className = 'section';
+  const cc = p.customColors || { bg: '#f3efe6', c0: '#18181b', c1: '#be123c', c2: '#f97316', c3: '#facc15' };
+  const en = p.enabledStops || [true, true, true, true];
+  const curMetric = isGaze ? (p.gazeParams.gazeColorMetric || 'speed') : (p.colorMetric || 'grade');
+
+  sec3.innerHTML = `
+    <div class="section-head"><span class="section-title">${isGaze ? 'Paleta &amp; Farebné mapovanie lúčov' : 'Paleta GPX pigmentu &amp; Stopa'}</span></div>
+    <div class="palette-grid" id="slitPaletteGrid">
+      ${Object.keys(DEFAULT_PALETTES).map(k => {
+        const pal = DEFAULT_PALETTES[k];
+        return `<button class="palette-btn ${p.palette === k ? 'active' : ''}" data-pal="${k}"><div class="palette-swatches"><span style="background:${rgbToHex(pal.bg)}"></span><span style="background:${rgbToHex(pal.stops[0])}"></span><span style="background:${rgbToHex(pal.stops[1])}"></span><span style="background:${rgbToHex(pal.stops[2])}"></span></div><span class="palette-name">${pal.name}</span></button>`;
+      }).join('')}
+      <button class="palette-btn ${p.palette === 'custom' ? 'active' : ''}" data-pal="custom"><div class="palette-swatches" id="slitCustomSwatch"><span style="background:${cc.bg}"></span><span style="background:${cc.c0}"></span><span style="background:${cc.c1}"></span><span style="background:${cc.c2}"></span></div><span class="palette-name">Vlastná</span></button>
+    </div>
+    <div class="control-row" style="margin-top:6px; margin-bottom:2px;"><span class="control-label">Uzly palety</span><span class="mono-small">klik na názov = zap/vyp</span></div>
+    <div class="custom-colors-grid" id="slitColorsGrid">
+      <div class="color-slot"><input type="color" id="scBg" value="${cc.bg}" /><span>Papier</span></div>
+      ${['Min', 'Str 1', 'Str 2', 'Max'].map((lbl, idx) => `<div class="color-slot ${en[idx] ? '' : 'off'}" data-stop-slot="${idx}"><input type="color" id="scC${idx}" value="${cc['c' + idx]}" /><button type="button" class="color-toggle ${en[idx] ? 'active' : ''}" data-stop="${idx}"><span class="stop-dot"></span>${lbl}</button></div>`).join('')}
+    </div>
+    <div class="control-group" style="margin-top:10px;"><label class="control-label" style="display:block; margin-bottom:4px;">Farebné mapovanie GPX</label>
+      <select id="slitColorMetric">
+        <option value="speed" ${curMetric === 'speed' ? 'selected' : ''}>Rýchlosť (km/h)</option>
+        <option value="decel" ${curMetric === 'decel' ? 'selected' : ''}>Spomalenie Δv (brzdné zóny)</option>
+        <option value="ele" ${curMetric === 'ele' ? 'selected' : ''}>Nadmorská výška (m)</option>
+        <option value="grade" ${curMetric === 'grade' ? 'selected' : ''}>Sklon terénu (%)</option>
+        <option value="hr" ${curMetric === 'hr' ? 'selected' : ''}>Srdcový tep (bpm)</option>
+        ${isGaze ? '' : `<option value="curvature" ${curMetric === 'curvature' ? 'selected' : ''}>Krivosť zákrut</option>`}
+        <option value="mono" ${curMetric === 'mono' ? 'selected' : ''}>Monochromatická</option>
+      </select>
+    </div>
+    ${isGaze ? '' : `<div class="control-group"><div class="control-row"><label class="control-label">Hrúbka zdrojovej GPX stopy</label><span class="control-val" id="slitStrokeVal">${p.strokeWidth} px</span></div><input type="range" id="slitStroke" min="2" max="36" value="${p.strokeWidth}" /></div>`}
+  `;
+  el.layerInspector.appendChild(sec3);
+
+  sec3.querySelector('#slitPaletteGrid').addEventListener('click', (e) => {
+    const btn = e.target.closest('.palette-btn'); if (!btn) return;
+    p.palette = btn.dataset.pal;
+    if (p.palette !== 'custom') {
+      const pal = DEFAULT_PALETTES[p.palette];
+      p.customColors = { bg: rgbToHex(pal.bg), c0: rgbToHex(pal.stops[0]), c1: rgbToHex(pal.stops[1]), c2: rgbToHex(pal.stops[2]), c3: rgbToHex(pal.stops[3]) };
+      const paper = layerStack.getPaperLayer();
+      if (paper) { paper.params.color = p.customColors.bg; compositor.invalidateLayer(paper.id); }
+    }
+    renderLayerInspector(); rebuildThis();
+  });
+
+  ['scBg', 'scC0', 'scC1', 'scC2', 'scC3'].forEach(cid => {
+    sec3.querySelector(`#${cid}`).addEventListener('input', () => {
+      p.customColors = {
+        bg: sec3.querySelector('#scBg').value, c0: sec3.querySelector('#scC0').value,
+        c1: sec3.querySelector('#scC1').value, c2: sec3.querySelector('#scC2').value, c3: sec3.querySelector('#scC3').value
+      };
+      p.palette = 'custom';
+      const paper = layerStack.getPaperLayer();
+      if (paper && cid === 'scBg') {
+        paper.params.color = p.customColors.bg;
+        compositor.invalidateLayer(paper.id);
+        refreshDisplayPreservingSlits({ refreshLiveSliceIfUncommitted: false });
+        return;
+      }
+      sec3.querySelectorAll('.palette-btn').forEach(b => b.classList.toggle('active', b.dataset.pal === 'custom'));
+      const spans = sec3.querySelectorAll('#slitCustomSwatch span');
+      [p.customColors.bg, p.customColors.c0, p.customColors.c1, p.customColors.c2].forEach((col, i) => { if (spans[i]) spans[i].style.background = col; });
+      debouncedRebuildActiveSlit();
+    });
+  });
+
+  sec3.querySelector('#slitColorsGrid').addEventListener('click', (e) => {
+    const btn = e.target.closest('.color-toggle'); if (!btn) return;
+    const idx = Number(btn.dataset.stop);
+    if (p.enabledStops[idx] && p.enabledStops.filter(Boolean).length <= 1) { showToast('Aspoň jedna farba musí zostať zapnutá.'); return; }
+    p.enabledStops[idx] = !p.enabledStops[idx]; renderLayerInspector(); rebuildThis();
+  });
+
+  sec3.querySelector('#slitColorMetric').addEventListener('change', (e) => {
+    if (isGaze) p.gazeParams.gazeColorMetric = e.target.value;
+    else p.colorMetric = e.target.value;
+    rebuildThis();
+  });
+
+  const strokeInp = sec3.querySelector('#slitStroke');
+  if (strokeInp) {
+    strokeInp.addEventListener('input', (e) => {
+      p.strokeWidth = +e.target.value;
+      sec3.querySelector('#slitStrokeVal').textContent = `${p.strokeWidth} px`;
+      debouncedRebuildActiveSlit();
+    });
+  }
+}
+
+function renderGazeInspector(layer, rebuildThis) {
+  const p = layer.params;
+  const gp = p.gazeParams;
+
+  const liveRedrawGaze = (reinitUnderlay = false) => {
+    const entry = compositor.getSlitEntry(layer.id);
+    if (!reinitUnderlay && entry && entry.isGaze) {
+      const frac = entry.hasRendered ? entry.progress : 1.0;
+      compositor.renderGazeEntry(entry, frac, false);
+      compositor.composeToDisplay(displayCtx, true);
+      syncHudFromActiveSlit();
+    } else {
+      rebuildThis();
+    }
+  };
+
+  const secT = document.createElement('div');
+  secT.className = 'section';
+  secT.innerHTML = `
+    <div class="section-head">
+      <span class="section-title">Cieľový bod T (Harbor Gaze)</span>
+      <button id="btnResetGazeTarget" class="sm" title="Vrátiť cieľ na kotviaci bod">↺ Reset T</button>
+    </div>
+    <div class="control-group">
+      <label class="control-label" style="display:block; margin-bottom:4px;">GPX trasa</label>
+      <select id="gazeTrackSel">${buildTrackSelectorHtml(p.trackId)}</select>
+    </div>
+    <div class="control-group">
+      <label class="control-label" style="display:block; margin-bottom:4px;">Východiskové ukotvenie cieľa T</label>
+      <select id="gazeAnchorSel">
+        <option value="track-end" ${gp.targetAnchor === 'track-end' ? 'selected' : ''}>Koniec GPX trasy (prístav / cieľ)</option>
+        <option value="lowest-point" ${gp.targetAnchor === 'lowest-point' ? 'selected' : ''}>Najnižší výškový bod zjazdu</option>
+        <option value="canvas-center" ${gp.targetAnchor === 'canvas-center' ? 'selected' : ''}>Stred plátna</option>
+      </select>
+    </div>
+    <div class="offset-grid">
+      <div>
+        <div class="control-row"><label class="control-label">Pozícia cieľa X</label><span class="control-val" id="gazeOffXVal">${gp.targetOffsetX > 0 ? '+' : ''}${gp.targetOffsetX}%</span></div>
+        <input type="range" id="gazeOffX" min="-100" max="100" step="0.5" value="${gp.targetOffsetX}" />
+      </div>
+      <div>
+        <div class="control-row"><label class="control-label">Pozícia cieľa Y</label><span class="control-val" id="gazeOffYVal">${gp.targetOffsetY > 0 ? '+' : ''}${gp.targetOffsetY}%</span></div>
+        <input type="range" id="gazeOffY" min="-100" max="100" step="0.5" value="${gp.targetOffsetY}" />
+      </div>
+    </div>
+    <button id="btnPickGazeTarget" class="${app.isPickingGazeTarget ? 'active' : ''}" style="width:100%; margin-top:8px;">
+      ${app.isPickingGazeTarget ? '⌖ Klikni / ťahaj cieľ na plátne (ESC)' : '⌖ Vybrať cieľ kliknutím na plátno'}
+    </button>
+    <div class="control-group control-divider">
+      <label class="control-label" style="display:block; margin-bottom:4px;">Orientácia zorného klinu</label>
+      <select id="gazeApexMode">
+        <option value="rider-to-target" ${gp.apexMode !== 'target-to-rider' ? 'selected' : ''}>Špička v bode GPX → rozširuje sa k cieľu T</option>
+        <option value="target-to-rider" ${gp.apexMode === 'target-to-rider' ? 'selected' : ''}>Špička v cieli T → základňa sleduje jazdca</option>
+      </select>
+    </div>
+  `;
+  el.layerInspector.appendChild(secT);
+
+  secT.querySelector('#gazeTrackSel').addEventListener('change', (e) => { p.trackId = e.target.value || null; rebuildThis(); });
+  secT.querySelector('#gazeAnchorSel').addEventListener('change', (e) => {
+    gp.targetAnchor = e.target.value; gp.targetOffsetX = 0; gp.targetOffsetY = 0;
+    renderLayerInspector(); liveRedrawGaze(false);
+  });
+  secT.querySelector('#gazeOffX').addEventListener('input', (e) => {
+    gp.targetOffsetX = Number(e.target.value);
+    secT.querySelector('#gazeOffXVal').textContent = `${gp.targetOffsetX > 0 ? '+' : ''}${gp.targetOffsetX}%`;
+    liveRedrawGaze(false);
+  });
+  secT.querySelector('#gazeOffY').addEventListener('input', (e) => {
+    gp.targetOffsetY = Number(e.target.value);
+    secT.querySelector('#gazeOffYVal').textContent = `${gp.targetOffsetY > 0 ? '+' : ''}${gp.targetOffsetY}%`;
+    liveRedrawGaze(false);
+  });
+  secT.querySelector('#btnPickGazeTarget').addEventListener('click', () => {
+    setGazePickMode(!app.isPickingGazeTarget);
+    if (app.isPickingGazeTarget) showToast('Klikni alebo potiahni priamo na plátne pre umiestnenie cieľa T.');
+  });
+  secT.querySelector('#btnResetGazeTarget').addEventListener('click', () => {
+    gp.targetOffsetX = 0; gp.targetOffsetY = 0;
+    renderLayerInspector(); liveRedrawGaze(false);
+  });
+  secT.querySelector('#gazeApexMode').addEventListener('change', (e) => { gp.apexMode = e.target.value; liveRedrawGaze(false); });
+
+  const secG = document.createElement('div');
+  secG.className = 'section';
+  secG.innerHTML = `
+    <div class="section-head"><span class="section-title">Tunelové videnie &amp; Geometria</span></div>
+    <div class="control-group">
+      <div class="control-row"><label class="control-label">Min uhol (° — rýchle rovinky)</label><span class="control-val" id="gazeMinAngVal">${gp.minAngle}°</span></div>
+      <input type="range" id="gazeMinAng" min="1" max="45" step="1" value="${gp.minAngle}" />
+    </div>
+    <div class="control-group">
+      <div class="control-row"><label class="control-label">Max uhol (° — pomalé vracačky)</label><span class="control-val" id="gazeMaxAngVal">${gp.maxAngle}°</span></div>
+      <input type="range" id="gazeMaxAng" min="10" max="140" step="1" value="${gp.maxAngle}" />
+    </div>
+    <div class="control-group">
+      <div class="control-row"><label class="control-label">Dĺžka / dosah lúča (% vzdialenosti k T)</label><span class="control-val" id="gazeReachVal">${gp.rayReach}%</span></div>
+      <input type="range" id="gazeReach" min="10" max="180" step="2" value="${gp.rayReach}" />
+    </div>
+    <div class="control-group">
+      <div class="control-row"><label class="control-label">Krok vzorkovania GPX</label><span class="control-val" id="gazeStepVal">${gp.sampleStep}</span></div>
+      <input type="range" id="gazeStep" min="1" max="30" step="1" value="${gp.sampleStep}" />
+    </div>
+    <div class="control-group">
+      <div class="control-row"><label class="control-label">Odozva tunelového zúženia</label><span class="control-val" id="gazeCurveVal">${Number(gp.angleCurve).toFixed(2)}×</span></div>
+      <input type="range" id="gazeCurve" min="0.4" max="3.0" step="0.05" value="${gp.angleCurve}" />
+    </div>
+  `;
+  el.layerInspector.appendChild(secG);
+
+  secG.querySelector('#gazeMinAng').addEventListener('input', (e) => {
+    gp.minAngle = +e.target.value;
+    if (gp.maxAngle < gp.minAngle) { gp.maxAngle = gp.minAngle; secG.querySelector('#gazeMaxAng').value = gp.maxAngle; secG.querySelector('#gazeMaxAngVal').textContent = `${gp.maxAngle}°`; }
+    secG.querySelector('#gazeMinAngVal').textContent = `${gp.minAngle}°`;
+    liveRedrawGaze(false);
+  });
+  secG.querySelector('#gazeMaxAng').addEventListener('input', (e) => {
+    gp.maxAngle = +e.target.value;
+    if (gp.minAngle > gp.maxAngle) { gp.minAngle = gp.maxAngle; secG.querySelector('#gazeMinAng').value = gp.minAngle; secG.querySelector('#gazeMinAngVal').textContent = `${gp.minAngle}°`; }
+    secG.querySelector('#gazeMaxAngVal').textContent = `${gp.maxAngle}°`;
+    liveRedrawGaze(false);
+  });
+  secG.querySelector('#gazeReach').addEventListener('input', (e) => { gp.rayReach = +e.target.value; secG.querySelector('#gazeReachVal').textContent = `${gp.rayReach}%`; liveRedrawGaze(false); });
+  secG.querySelector('#gazeStep').addEventListener('input', (e) => { gp.sampleStep = +e.target.value; secG.querySelector('#gazeStepVal').textContent = `${gp.sampleStep}`; liveRedrawGaze(false); });
+  secG.querySelector('#gazeCurve').addEventListener('input', (e) => { gp.angleCurve = +e.target.value; secG.querySelector('#gazeCurveVal').textContent = `${gp.angleCurve.toFixed(2)}×`; liveRedrawGaze(false); });
+
+  const secV = document.createElement('div');
+  secV.className = 'section';
+  secV.innerHTML = `
+    <div class="section-head"><span class="section-title">Vykreslenie, Hairlines &amp; Podklad</span></div>
+    <div class="control-group">
+      <div class="control-row"><label class="control-label">Krytie jedného lúča (akumulácia)</label><span class="control-val" id="gazeWedgeOpVal">${gp.wedgeOpacity}%</span></div>
+      <input type="range" id="gazeWedgeOp" min="2" max="65" step="1" value="${gp.wedgeOpacity}" />
+    </div>
+    <div class="control-group">
+      <div class="control-row"><label class="control-label">Úbytok krytia pozdĺž lúča (Falloff)</label><span class="control-val" id="gazeFalloffVal">${Number(gp.falloff).toFixed(2)}</span></div>
+      <input type="range" id="gazeFalloff" min="0.4" max="4.0" step="0.05" value="${gp.falloff}" />
+    </div>
+    <div class="control-group">
+      <label class="control-label" style="display:block; margin-bottom:4px;">Miešanie prekrývajúcich sa lúčov</label>
+      <select id="gazeWedgeBlend">
+        <option value="screen" ${gp.wedgeBlend === 'screen' ? 'selected' : ''}>Závoj (screen — tmavé pozadie)</option>
+        <option value="lighter" ${gp.wedgeBlend === 'lighter' ? 'selected' : ''}>Aditívne svetlo (lighter — maják)</option>
+        <option value="multiply" ${gp.wedgeBlend === 'multiply' ? 'selected' : ''}>Násobenie (multiply — svetlý papier)</option>
+        <option value="source-over" ${gp.wedgeBlend === 'source-over' ? 'selected' : ''}>Normálny (source-over)</option>
+      </select>
+    </div>
+    <div class="control-group control-divider">
+      <label class="control-label" style="display:block; margin-bottom:4px;">Štruktúra &amp; interakcia s podkladom</label>
+      <select id="gazeTexMode">
+        <option value="clean" ${gp.textureMode === 'clean' ? 'selected' : ''}>Čistý axiálny gradient</option>
+        <option value="slit-wedge" ${gp.textureMode === 'slit-wedge' ? 'selected' : ''}>Slit-Wedge (rez a prenos podkladu do klinu)</option>
+        <option value="hatch" ${gp.textureMode === 'hatch' ? 'selected' : ''}>Architektonické šrafovanie vnútri klinu</option>
+        <option value="toner-grain" ${gp.textureMode === 'toner-grain' ? 'selected' : ''}>Tonerové mikrozrno (riso)</option>
+      </select>
+    </div>
+    <div class="control-group ${gp.textureMode === 'clean' ? 'hidden' : ''}" id="gazeTexStrWrap">
+      <div class="control-row"><label class="control-label">Sila štruktúry / Slit-Wedge</label><span class="control-val" id="gazeTexStrVal">${gp.textureStrength}%</span></div>
+      <input type="range" id="gazeTexStr" min="0" max="100" step="2" value="${gp.textureStrength}" />
+    </div>
+    <div class="control-group control-divider">
+      <div class="control-row"><label class="control-label">Sila obrysovej linky (Hairline)</label><span class="control-val" id="gazeHairStrVal">${gp.hairlineStrength}%</span></div>
+      <input type="range" id="gazeHairStr" min="0" max="100" step="2" value="${gp.hairlineStrength}" />
+    </div>
+    <div class="control-group">
+      <div class="control-row"><label class="control-label">Hrúbka obrysovej linky</label><span class="control-val" id="gazeHairWVal">${gp.hairlineWidth} px</span></div>
+      <input type="range" id="gazeHairW" min="0.25" max="3.0" step="0.05" value="${gp.hairlineWidth}" />
+    </div>
+    <label class="check-row"><input type="checkbox" id="gazeCenterAxis" ${gp.showCenterAxis ? 'checked' : ''} />Vodiaca os lúča (Pᵢ → T)</label>
+  `;
+  el.layerInspector.appendChild(secV);
+
+  secV.querySelector('#gazeWedgeOp').addEventListener('input', (e) => { gp.wedgeOpacity = +e.target.value; secV.querySelector('#gazeWedgeOpVal').textContent = `${gp.wedgeOpacity}%`; liveRedrawGaze(false); });
+  secV.querySelector('#gazeFalloff').addEventListener('input', (e) => { gp.falloff = +e.target.value; secV.querySelector('#gazeFalloffVal').textContent = gp.falloff.toFixed(2); liveRedrawGaze(false); });
+  secV.querySelector('#gazeWedgeBlend').addEventListener('change', (e) => { gp.wedgeBlend = e.target.value; liveRedrawGaze(false); });
+  secV.querySelector('#gazeTexMode').addEventListener('change', (e) => {
+    gp.textureMode = e.target.value;
+    secV.querySelector('#gazeTexStrWrap').classList.toggle('hidden', gp.textureMode === 'clean');
+    liveRedrawGaze(gp.textureMode === 'slit-wedge');
+  });
+  secV.querySelector('#gazeTexStr').addEventListener('input', (e) => { gp.textureStrength = +e.target.value; secV.querySelector('#gazeTexStrVal').textContent = `${gp.textureStrength}%`; liveRedrawGaze(false); });
+  secV.querySelector('#gazeHairStr').addEventListener('input', (e) => { gp.hairlineStrength = +e.target.value; secV.querySelector('#gazeHairStrVal').textContent = `${gp.hairlineStrength}%`; liveRedrawGaze(false); });
+  secV.querySelector('#gazeHairW').addEventListener('input', (e) => { gp.hairlineWidth = +e.target.value; secV.querySelector('#gazeHairWVal').textContent = `${gp.hairlineWidth} px`; liveRedrawGaze(false); });
+  secV.querySelector('#gazeCenterAxis').addEventListener('change', (e) => { gp.showCenterAxis = e.target.checked; liveRedrawGaze(false); });
+
+  renderPaletteSectionForSlitLayer(layer, () => liveRedrawGaze(false));
+}
+
+function renderSlitInspector(layer) {
+  hydrateSlitParams(layer);
+  const p = layer.params;
+  const rebuildThis = () => rebuildSlitLayer(layer.id, { runSliceIfEnabled: true });
+
+  const modeSec = document.createElement('div');
+  modeSec.className = 'section';
+  modeSec.style.paddingBottom = '10px';
+  modeSec.innerHTML = `
+    <div class="section-head" style="margin-bottom:7px;">
+      <span class="section-title">Režim vizualizácie GPX</span>
+      <span class="mono-small">${p.slitMode === 'gaze' ? 'Harbor Gaze' : 'Fyzikálna čepeľ'}</span>
+    </div>
+    <div class="mode-switch" id="slitModeSwitch">
+      <button type="button" class="${p.slitMode !== 'gaze' ? 'active' : ''}" data-mode="slit">Štrbina</button>
+      <button type="button" class="${p.slitMode === 'gaze' ? 'active' : ''}" data-mode="gaze">⊿ Zorný kužeľ</button>
+    </div>
+  `;
+  el.layerInspector.appendChild(modeSec);
+
+  modeSec.querySelector('#slitModeSwitch').addEventListener('click', async (e) => {
+    const btn = e.target.closest('button[data-mode]');
+    if (!btn || btn.dataset.mode === p.slitMode) return;
+    setGazePickMode(false);
+    app.isPlaying = false;
+    p.slitMode = btn.dataset.mode;
+    if (p.slitMode === 'gaze' && !p._gazeBlendInitialized) {
+      p.gazeParams.wedgeBlend = compositor.isDarkPaper() ? 'screen' : 'multiply';
+      p._gazeBlendInitialized = true;
+    }
+    renderLayerListUI();
+    renderLayerInspector();
+    await rebuildThis();
+  });
+
+  if (p.slitMode === 'gaze') {
+    renderGazeInspector(layer, rebuildThis);
+    return;
+  }
+
+  const sec1 = document.createElement('div');
+  sec1.className = 'section';
+  const brushes = registry.listBrushes();
+  sec1.innerHTML = `
+    <div class="section-head"><span class="section-title">Štetec &amp; Kanály štrbiny</span></div>
+    <div class="control-group"><label class="control-label" style="display:block; margin-bottom:4px;">GPX trasa</label><select id="slitTrackSel">${buildTrackSelectorHtml(p.trackId)}</select></div>
+    <label class="check-row"><input type="checkbox" id="slitDrawRoute" ${p.drawRoute !== false ? 'checked' : ''} />Kresliť pigment GPX trasy (drawRoute)</label>
+    <label class="check-row"><input type="checkbox" id="slitAffectUnderlay" ${p.affectUnderlay !== false ? 'checked' : ''} />Rozmazávať vrstvy pod sebou (affectUnderlay)</label>
+    <div class="control-divider">
+      <div class="control-row"><span class="control-label">Fyzika štetca (Pluginy)</span></div>
+      <div class="brush-grid" id="slitBrushGrid">
+        ${brushes.map(b => `<button class="media-card ${b.id === p.brushId ? 'active' : ''}" data-brush="${b.id}"><span class="media-card-title">${escapeHtml(b.name)}</span><span class="media-card-desc">${escapeHtml(b.description || '')}</span></button>`).join('')}
+      </div>
+      <div id="slitBrushExtraParams"></div>
+    </div>
+    <div class="control-divider">
+      <div class="control-group"><div class="control-row"><label class="control-label">Dĺžka ťahu / sila rozmazania</label><span class="control-val" id="slitRetVal">${p.retention}%</span></div><input type="range" id="slitRet" min="15" max="99" value="${p.retention}" /></div>
+      <div class="control-group"><div class="control-row"><label class="control-label">Naberanie pigmentu čepeľou</label><span class="control-val" id="slitPickVal">${p.pickup}%</span></div><input type="range" id="slitPick" min="10" max="100" value="${p.pickup}" /></div>
+      <div class="control-group"><div class="control-row"><label class="control-label">Drsnosť čepele / difúzia</label><span class="control-val" id="slitTexVal">${p.texture}%</span></div><input type="range" id="slitTex" min="0" max="100" value="${p.texture}" /></div>
+      <label class="check-row"><input type="checkbox" id="slitWetOnWet" ${p.wetOnWet !== false ? 'checked' : ''} />Mokrý povrch (Wet-on-Wet)</label>
+    </div>
+  `;
+  el.layerInspector.appendChild(sec1);
+
+  const renderBrushExtra = () => {
+    const brush = registry.getBrush(p.brushId);
+    buildSchemaControls(sec1.querySelector('#slitBrushExtraParams'), brush?.params || [], p.brushParams, {
+      onInput: () => debouncedRebuildActiveSlit(),
+      onChange: () => rebuildThis()
+    });
+  };
+  renderBrushExtra();
+
+  sec1.querySelector('#slitTrackSel').addEventListener('change', (e) => { p.trackId = e.target.value || null; rebuildThis(); });
+  sec1.querySelector('#slitDrawRoute').addEventListener('change', (e) => {
+    p.drawRoute = e.target.checked;
+    const entry = compositor.getSlitEntry(layer.id);
+    if (entry && entry.hasRendered && !entry.isLiveSlice) {
+      compositor.composeToDisplay(displayCtx, true);
+    } else {
+      rebuildThis();
+    }
+  });
+  sec1.querySelector('#slitAffectUnderlay').addEventListener('change', (e) => {
+    p.affectUnderlay = e.target.checked;
+    const entry = compositor.getSlitEntry(layer.id);
+    if (entry && entry.hasRendered && !entry.isLiveSlice && (!p.affectUnderlay || entry.hasUnderlayCapture)) {
+      compositor.composeToDisplay(displayCtx, true);
+    } else {
+      rebuildThis();
+    }
+  });
+  sec1.querySelector('#slitBrushGrid').addEventListener('click', (e) => {
+    const btn = e.target.closest('.media-card'); if (!btn) return;
+    p.brushId = btn.dataset.brush;
+    sec1.querySelectorAll('.media-card').forEach(b => b.classList.toggle('active', b === btn));
+    p.brushParams = { ...registry.getDefaults('brushes', p.brushId), ...p.brushParams };
+    renderBrushExtra(); rebuildThis();
+  });
+  sec1.querySelector('#slitRet').addEventListener('input', (e) => { p.retention = +e.target.value; sec1.querySelector('#slitRetVal').textContent = `${p.retention}%`; debouncedRebuildActiveSlit(); });
+  sec1.querySelector('#slitPick').addEventListener('input', (e) => { p.pickup = +e.target.value; sec1.querySelector('#slitPickVal').textContent = `${p.pickup}%`; debouncedRebuildActiveSlit(); });
+  sec1.querySelector('#slitTex').addEventListener('input', (e) => { p.texture = +e.target.value; sec1.querySelector('#slitTexVal').textContent = `${p.texture}%`; debouncedRebuildActiveSlit(); });
+  sec1.querySelector('#slitWetOnWet').addEventListener('change', (e) => { p.wetOnWet = e.target.checked; debouncedRebuildActiveSlit(); });
+
+  const sec2 = document.createElement('div');
+  sec2.className = 'section';
+  const scanners = registry.listScanners();
+  const mOpts = (cur) => [
+    ['speed', 'Rýchlosť (GPX km/h)'], ['grade', 'Sklon terénu (%)'], ['hr', 'Srdcový tep (HR bpm)'],
+    ['ele', 'Nadmorská výška (m)'], ['curvature', 'Krivosť zákrut'], ['manual', 'Manuálne (bez modulácie)']
+  ].map(([v, l]) => `<option value="${v}" ${v === cur ? 'selected' : ''}>${l}</option>`).join('');
+
+  sec2.innerHTML = `
+    <div class="section-head"><span class="section-title">Univerzálna štrbina &amp; Modulácia</span></div>
+    <div class="control-group"><label class="control-label" style="display:block; margin-bottom:4px;">Geometria skenera</label><select id="slitScannerSel">${scanners.map(sc => `<option value="${sc.id}" ${sc.id === p.scannerId ? 'selected' : ''}>${escapeHtml(sc.name)}</option>`).join('')}</select></div>
+    <div id="slitAngleQuickWrap" class="grid-4" style="margin-bottom: 8px;">
+      <button class="sm ang-q" data-ang="90">90° ↓</button><button class="sm ang-q" data-ang="0">0° →</button>
+      <button class="sm ang-q" data-ang="45">45° ↘</button><button class="sm ang-q" data-ang="135">135° ↙</button>
+    </div>
+    <div id="slitScannerParams"></div>
+    <div class="control-divider">
+      <div class="control-group"><label class="control-label" style="display:block; margin-bottom:4px;">Riadenie rýchlosti animácie</label>
+        <select id="slitSpeedDriver">
+          <option value="geometry" ${p.speedDriver === 'geometry' ? 'selected' : ''}>Geometria trasy</option>
+          <option value="gpx-speed" ${p.speedDriver === 'gpx-speed' ? 'selected' : ''}>Rýchlosť z GPX</option>
+          <option value="constant" ${p.speedDriver === 'constant' ? 'selected' : ''}>Konštantná</option>
+        </select>
+      </div>
+      <div class="control-group"><div class="control-row"><label class="control-label">Základná rýchlosť</label><span class="control-val" id="slitSpeedVal">${p.scanSpeed}%</span></div><input type="range" id="slitSpeed" min="5" max="100" value="${p.scanSpeed}" /></div>
+    </div>
+    <div class="control-divider">
+      <div class="control-group"><label class="control-label" style="display:block; margin-bottom:4px;">Dĺžku rozmazania riadi</label><select id="slitModMetric">${mOpts(p.modMetric)}</select></div>
+      <div class="control-group"><div class="control-row"><label class="control-label">Sila vplyvu</label><span class="control-val" id="slitModDepthVal">${p.modDepth}%</span></div><input type="range" id="slitModDepth" min="0" max="100" value="${p.modDepth}" /></div>
+    </div>
+    <div class="control-divider">
+      <div class="control-group"><label class="control-label" style="display:block; margin-bottom:4px;">Dynamickú šírku štrbiny riadi</label><select id="slitWidthMetric">${mOpts(p.widthMetric || 'manual')}</select></div>
+      <div class="control-group"><div class="control-row"><label class="control-label">Hĺbka dynamickej šírky</label><span class="control-val" id="slitWidthDepthVal">${p.widthDepth || 0}%</span></div><input type="range" id="slitWidthDepth" min="0" max="100" value="${p.widthDepth || 0}" /></div>
+    </div>
+  `;
+  el.layerInspector.appendChild(sec2);
+
+  const renderScannerExtra = () => {
+    const sc = registry.getScanner(p.scannerId);
+    sec2.querySelector('#slitAngleQuickWrap').classList.toggle('hidden', p.scannerId !== 'angled-linear');
+    buildSchemaControls(sec2.querySelector('#slitScannerParams'), sc?.params || [], p.scannerParams, {
+      onInput: (key) => {
+        const entry = compositor.getSlitEntry(layer.id);
+        if (key === 'edgeSoftness' && entry?.sim) updateBladeEdgeMask(entry.sim);
+        debouncedRebuildActiveSlit();
+      },
+      onChange: () => rebuildThis()
+    });
+  };
+  renderScannerExtra();
+
+  sec2.querySelector('#slitScannerSel').addEventListener('change', (e) => {
+    p.scannerId = e.target.value;
+    p.scannerParams = { ...registry.getDefaults('scanners', p.scannerId), ...p.scannerParams };
+    renderScannerExtra(); rebuildThis();
+  });
+  sec2.querySelector('#slitAngleQuickWrap').addEventListener('click', (e) => {
+    const btn = e.target.closest('.ang-q'); if (!btn) return;
+    p.scannerParams.angleDeg = Number(btn.dataset.ang); renderScannerExtra(); rebuildThis();
+  });
+  sec2.querySelector('#slitSpeedDriver').addEventListener('change', (e) => { p.speedDriver = e.target.value; });
+  sec2.querySelector('#slitSpeed').addEventListener('input', (e) => { p.scanSpeed = +e.target.value; sec2.querySelector('#slitSpeedVal').textContent = `${p.scanSpeed}%`; });
+  sec2.querySelector('#slitModMetric').addEventListener('change', (e) => { p.modMetric = e.target.value; debouncedRebuildActiveSlit(); });
+  sec2.querySelector('#slitModDepth').addEventListener('input', (e) => { p.modDepth = +e.target.value; sec2.querySelector('#slitModDepthVal').textContent = `${p.modDepth}%`; debouncedRebuildActiveSlit(); });
+  sec2.querySelector('#slitWidthMetric').addEventListener('change', (e) => { p.widthMetric = e.target.value; debouncedRebuildActiveSlit(); });
+  sec2.querySelector('#slitWidthDepth').addEventListener('input', (e) => { p.widthDepth = +e.target.value; sec2.querySelector('#slitWidthDepthVal').textContent = `${p.widthDepth}%`; debouncedRebuildActiveSlit(); });
+
   renderPaletteSectionForSlitLayer(layer, rebuildThis);
 }
 
@@ -1161,10 +1610,7 @@ function bindEvents() {
           trackId: gpxStore.getActive()?.id || null,
           slitMode: 'gaze',
           _gazeBlendInitialized: true,
-          gazeParams: {
-            ...getDefaultGazeParams(),
-            wedgeBlend: darkPaper ? 'screen' : 'multiply'
-          }
+          gazeParams: { ...getDefaultGazeParams(), wedgeBlend: darkPaper ? 'screen' : 'multiply' }
         }
       });
       await rebuildSlitLayer(added.id, { runSliceIfEnabled: true });
@@ -1337,7 +1783,6 @@ function bindEvents() {
     gp.targetOffsetX = off.targetOffsetX;
     gp.targetOffsetY = off.targetOffsetY;
 
-    // Živá synchronizácia sliderov X/Y v inspektore bez jeho prestavby
     const inpX = document.getElementById('gazeOffX');
     const inpY = document.getElementById('gazeOffY');
     const valX = document.getElementById('gazeOffXVal');
@@ -1356,7 +1801,6 @@ function bindEvents() {
   el.canvasStage.addEventListener('pointerdown', (e) => {
     if (e.target.closest('.zoom-controls') || e.target.closest('.render-overlay')) return;
 
-    // 1. Ak sme v režime výberu cieľa T alebo sme chytili priamo krížik cieľa T na plátne
     const { layer, entry } = getActiveSlitPair();
     if (layer && layer.visible && entry && entry.isGaze) {
       let grabTarget = app.isPickingGazeTarget;
@@ -1376,7 +1820,6 @@ function bindEvents() {
       }
     }
 
-    // 2. Bežný posun plátna
     isPanning = true; pSX = e.clientX; pSY = e.clientY; pIX = app.viewPanX; pIY = app.viewPanY;
     el.canvasStage.classList.add('panning'); el.canvasStage.setPointerCapture(e.pointerId);
   });

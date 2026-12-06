@@ -365,7 +365,7 @@ button.icon-btn { padding: 3px 6px; min-width: 24px; font-family: var(--font-mon
   backdrop-filter: blur(8px);
   z-index: var(--z-toolbar);
 }
-.toolbar-group { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.toolbar-group { display: flex; align-items: center; gap: 6px; min-width: 0; flex-shrink: 0; }
 .live-pill {
   display: inline-flex;
   align-items: center;
@@ -381,7 +381,7 @@ button.icon-btn { padding: 3px 6px; min-width: 24px; font-family: var(--font-mon
 }
 .live-pill.on { border-color: var(--accent); background: var(--accent-soft); color: var(--accent-text); }
 .live-pill input { accent-color: var(--accent); }
-.scrubber-wrap { flex: 1; max-width: 280px; display: flex; align-items: center; gap: 8px; min-width: 100px; }
+.scrubber-wrap { flex: 1 1 120px; max-width: 240px; display: flex; align-items: center; gap: 6px; min-width: 60px; }
 
 .canvas-stage {
   flex: 1;
@@ -488,6 +488,7 @@ button.icon-btn { padding: 3px 6px; min-width: 24px; font-family: var(--font-mon
 }
 .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
 
+@media (max-width: 1180px) { .scrubber-wrap { display: none; } }
 @media (max-width: 960px) {
   :root { --sidebar-w: 320px; }
   .sidebar { position: fixed; top: 0; left: 0; bottom: 0; box-shadow: 16px 0 40px rgba(0, 0, 0, 0.65); }
