@@ -8,17 +8,18 @@
 import {
   ASPECTS, DEFAULT_PALETTES, clamp, hexToRgb, isDarkColor,
   sampleColorStops, getPointMetricNorm, fastNoise, slugify
-} from './utils.js?v=2.9.2';
+} from './utils.js?v=2.10';
 import { registry } from './registry.js';
-import { createSlitSimulation, stepSlitSimulation } from './slit-engine.js?v=2.9.2';
+import { createSlitSimulation, stepSlitSimulation } from './slit-engine.js?v=2.10';
 import { getScannerMaxCursor } from './slit-geometry.js';
-import { renderTerrainLayerToCanvas } from '../modules/layers/terrain-layer.js?v=2.9.2';
-import { renderBleedLayerToCanvas } from '../modules/layers/bleed-layer.js?v=2.9.2';
-import { renderPowderLayerToCanvas, renderPowderLayerAsync } from '../modules/layers/powder-layer.js?v=2.9.2';
+import { renderTerrainLayerToCanvas } from '../modules/layers/terrain-layer.js?v=2.10';
+import { renderBleedLayerToCanvas } from '../modules/layers/bleed-layer.js?v=2.10';
+import { renderPowderLayerToCanvas, renderPowderLayerAsync } from '../modules/layers/powder-layer.js?v=2.10';
+import { renderShapesLayerToCanvas, renderShapesLayerAsync } from '../modules/layers/shapes-layer.js?v=2.10';
 import {
   renderGazeLayerToCanvas, renderGazeLayerAsync,
   drawGazeTargetReticle, resolveGazeTarget
-} from '../modules/layers/gaze-layer.js?v=2.9.2';
+} from '../modules/layers/gaze-layer.js?v=2.10';
 
 const imageCache = new Map();
 
@@ -272,7 +273,7 @@ export function getExportDimensions(aspectKey, exportPreset) {
 function runSlitInWorkerOrFallback(job, onProgress, isCancelled) {
   return new Promise((resolve, reject) => {
     let worker = null;
-    try { worker = new Worker(new URL('./export-worker.js?v=2.9.2', import.meta.url), { type: 'module' }); }
+    try { worker = new Worker(new URL('./export-worker.js?v=2.10', import.meta.url), { type: 'module' }); }
     catch (_err) { worker = null; }
 
     if (worker) {
@@ -417,6 +418,8 @@ export class Compositor {
     this.bleedCache = new Map();
     this.powderCache = new Map();
     this.lastPowderMeta = null;
+    this.shapesCache = new Map();
+    this.lastShapesMeta = null;
     this.lastTerrainSolar = null;
     this.showReticle = true;
     this.isPickingGazeTarget = false;
@@ -453,6 +456,7 @@ export class Compositor {
     this.terrainCacheByLayer.clear();
     this.bleedCache.clear();
     this.powderCache.clear();
+    this.shapesCache.clear();
   }
 
   /** Vymaže cache jednej konkrétnej vrstvy (ostatné vrstvy zostanú nedotknuté) */
@@ -463,6 +467,7 @@ export class Compositor {
     this.terrainCacheByLayer.delete(layerId);
     this.bleedCache.delete(layerId);
     this.powderCache.delete(layerId);
+    this.shapesCache.delete(layerId);
   }
 
   /** Odstráni záznamy vrstiev, ktoré už v zásobníku neexistujú */
@@ -474,6 +479,7 @@ export class Compositor {
     for (const id of this.terrainCacheByLayer.keys()) if (!valid.has(id)) this.terrainCacheByLayer.delete(id);
     for (const id of this.bleedCache.keys()) if (!valid.has(id)) this.bleedCache.delete(id);
     for (const id of this.powderCache.keys()) if (!valid.has(id)) this.powderCache.delete(id);
+    for (const id of this.shapesCache.keys()) if (!valid.has(id)) this.shapesCache.delete(id);
   }
 
   /** Vráti uložený stav renderu (progress) všetkých vrstiev Štrbina pre JSON zálohu v4 */
@@ -684,6 +690,18 @@ export class Compositor {
           this.powderCache.set(layer.id, { key, ...res });
           if (onStatus) onStatus(null);
         }
+      } else if (layer.type === 'shapes') {
+        const track = this.gpxStore.getById(layer.params?.trackId);
+        const { points } = this.gpxStore.project(track?.id, this.W, this.H, showFooter);
+        const key = `${this.W}x${this.H}|${track?.id}|${track?.cropStartM}|${track?.cropEndM}|${track?.curveSmooth}|${JSON.stringify(this.gpxStore.transform)}|${JSON.stringify(layer.params || {})}`;
+        const cached = this.shapesCache.get(layer.id);
+        if (!cached || cached.key !== key) {
+          if (onStatus) onStatus('Generujem tvary po GPX trase...');
+          const res = renderShapesLayerToCanvas(layer, points, this.W, this.H, this.scaleF);
+          this.lastShapesMeta = res;
+          this.shapesCache.set(layer.id, { key, ...res });
+          if (onStatus) onStatus(null);
+        }
       }
     }
   }
@@ -706,6 +724,7 @@ export class Compositor {
       if (l.type === 'terrain' && this.terrainCacheByLayer.has(l.id)) { hasNonPaper = true; break; }
       if (l.type === 'bleed' && this.bleedCache.has(l.id)) { hasNonPaper = true; break; }
       if (l.type === 'powder' && this.powderCache.has(l.id)) { hasNonPaper = true; break; }
+      if (l.type === 'shapes' && this.shapesCache.has(l.id)) { hasNonPaper = true; break; }
       if (l.type === 'slit' && this.slitStore.get(l.id)?.hasRendered) { hasNonPaper = true; break; }
       if (l.type === 'vector') { hasNonPaper = true; break; }
     }
@@ -759,6 +778,9 @@ export class Compositor {
       } else if (l.type === 'powder') {
         const c = this.powderCache.get(l.id)?.canvas;
         if (c) { ctx.save(); ctx.globalAlpha = op; ctx.globalCompositeOperation = blend; ctx.drawImage(c, 0, 0, this.W, this.H); ctx.restore(); }
+      } else if (l.type === 'shapes') {
+        const c = this.shapesCache.get(l.id)?.canvas;
+        if (c) { ctx.save(); ctx.globalAlpha = op; ctx.globalCompositeOperation = blend; ctx.drawImage(c, 0, 0, this.W, this.H); ctx.restore(); }
       } else if (l.type === 'slit') {
         const e = this.slitStore.get(l.id);
         if (e && e.hasRendered) {
@@ -795,6 +817,7 @@ export class Compositor {
           (l.type === 'terrain' && this.terrainCacheByLayer.has(l.id)) ||
           (l.type === 'bleed' && this.bleedCache.has(l.id)) ||
           (l.type === 'powder' && this.powderCache.has(l.id)) ||
+          (l.type === 'shapes' && this.shapesCache.has(l.id)) ||
           (l.type === 'slit' && this.slitStore.get(l.id)?.hasRendered)) {
         hasVisibleUnder = true;
         break;
@@ -824,6 +847,9 @@ export class Compositor {
         if (c) { ctx.save(); ctx.globalAlpha = op; ctx.globalCompositeOperation = blend; ctx.drawImage(c, 0, 0, this.W, this.H); ctx.restore(); }
       } else if (l.type === 'powder') {
         const c = this.powderCache.get(l.id)?.canvas;
+        if (c) { ctx.save(); ctx.globalAlpha = op; ctx.globalCompositeOperation = blend; ctx.drawImage(c, 0, 0, this.W, this.H); ctx.restore(); }
+      } else if (l.type === 'shapes') {
+        const c = this.shapesCache.get(l.id)?.canvas;
         if (c) { ctx.save(); ctx.globalAlpha = op; ctx.globalCompositeOperation = blend; ctx.drawImage(c, 0, 0, this.W, this.H); ctx.restore(); }
       } else if (l.type === 'slit') {
         const e = this.slitStore.get(l.id);
@@ -1035,6 +1061,15 @@ export class Compositor {
           targetCtx.drawImage(c, 0, 0, W, H);
           targetCtx.restore();
         }
+      } else if (layer.type === 'shapes') {
+        const c = this.shapesCache.get(layer.id)?.canvas;
+        if (c) {
+          targetCtx.save();
+          targetCtx.globalAlpha = op;
+          targetCtx.globalCompositeOperation = blend;
+          targetCtx.drawImage(c, 0, 0, W, H);
+          targetCtx.restore();
+        }
       } else if (layer.type === 'slit') {
         const entry = this.slitStore.get(layer.id);
         if (!entry) continue;
@@ -1215,6 +1250,18 @@ export class Compositor {
           });
           simCtx.save(); simCtx.globalAlpha = op; simCtx.globalCompositeOperation = blend; simCtx.drawImage(pCvs, 0, 0); simCtx.restore();
           releaseCanvas(pCvs);
+          hasNonPaperUnderlay = true;
+        } else if (layer.type === 'shapes') {
+          const track = this.gpxStore.getById(layer.params?.trackId);
+          const { points } = this.gpxStore.project(track?.id, simW, simH, showFooter);
+          const sCvs = await renderShapesLayerAsync(layer, points, simW, simH, scaleF, {
+            onProgress: (pct) => {
+              if (onProgress) onProgress(Math.max(6, Math.min(92, pct)), `Tvary po trase B1 (${dim.outW}×${dim.outH}) · ${pct}%`);
+            },
+            isCancelled
+          });
+          simCtx.save(); simCtx.globalAlpha = op; simCtx.globalCompositeOperation = blend; simCtx.drawImage(sCvs, 0, 0); simCtx.restore();
+          releaseCanvas(sCvs);
           hasNonPaperUnderlay = true;
         } else if (layer.type === 'slit' && layer.params?.slitMode === 'gaze') {
           const previewEntry = this.slitStore.get(layer.id);

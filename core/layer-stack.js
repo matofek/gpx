@@ -3,8 +3,9 @@
  * ========================================================================== */
 
 import { bus, EVENTS } from './events.js';
-import { createId, deepClone, DEFAULT_PALETTES, rgbToHex } from './utils.js?v=2.9.2';
-import { getDefaultGazeParams } from '../modules/layers/gaze-layer.js?v=2.9.2';
+import { createId, deepClone, DEFAULT_PALETTES, rgbToHex } from './utils.js?v=2.10';
+import { getDefaultGazeParams } from '../modules/layers/gaze-layer.js?v=2.10';
+import { getDefaultShapesParams } from '../modules/layers/shapes-layer.js?v=2.10';
 
 export const BLEND_MODES = [
   { value: 'source-over', label: 'Normálny (source-over)' },
@@ -22,6 +23,7 @@ export const LAYER_TYPE_META = {
   terrain: { label: 'GPS Reliéf (DEM)',  tag: 'DEM', defaultName: 'GPS Reliéf' },
   powder:  { label: 'Prach & Reliéf (DEM)', tag: 'PRH', defaultName: 'Prach & Reliéf' },
   bleed:   { label: 'Rozpitie (Voda & Akryl)', tag: 'VOD', defaultName: 'Rozpitie GPX' },
+  shapes:  { label: 'Tvary po trase (Pilulky)', tag: 'TVR', defaultName: 'Pilulky GPX' },
   slit:    { label: 'Štrbina (GPX)',     tag: 'ŠTR', defaultName: 'Štrbina GPX' },
   vector:  { label: 'Vektorová stopa',   tag: 'VEK', defaultName: 'Vektorová stopa' },
   footer:  { label: 'Švajčiarska pätka', tag: 'TYP', defaultName: 'Typografická pätka' }
@@ -97,6 +99,8 @@ export function createLayer(type, overrides = {}) {
       modMetric: 'grade',
       modDepth: 55
     };
+  } else if (type === 'shapes') {
+    base.params = getDefaultShapesParams();
   } else if (type === 'slit') {
     base.params = {
       slitMode: 'slit', gazeParams: getDefaultGazeParams(),
@@ -135,6 +139,14 @@ export function createLayer(type, overrides = {}) {
       ...(base.params.gazeParams || {}),
       ...(ovP.gazeParams && typeof ovP.gazeParams === 'object' ? ovP.gazeParams : {})
     };
+    mergedParams.customColors = {
+      ...(base.params.customColors || {}),
+      ...(ovP.customColors && typeof ovP.customColors === 'object' ? ovP.customColors : {})
+    };
+    mergedParams.enabledStops = (Array.isArray(ovP.enabledStops) && ovP.enabledStops.length === 4 && ovP.enabledStops.some(Boolean))
+      ? ovP.enabledStops.map(Boolean)
+      : (base.params.enabledStops ? base.params.enabledStops.slice() : [true, true, true, true]);
+  } else if (type === 'shapes') {
     mergedParams.customColors = {
       ...(base.params.customColors || {}),
       ...(ovP.customColors && typeof ovP.customColors === 'object' ? ovP.customColors : {})

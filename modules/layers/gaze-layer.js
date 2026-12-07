@@ -18,7 +18,7 @@
 import {
   DEFAULT_PALETTES, clamp, lerp, hexToRgb,
   sampleColorStops, getPointMetricNorm, posterCrispGrain
-} from '../../core/utils.js?v=2.9.2';
+} from '../../core/utils.js?v=2.10';
 
 /** Predvolené parametre modulu Zorný kužeľ */
 export function getDefaultGazeParams() {

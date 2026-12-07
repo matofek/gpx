@@ -2,15 +2,15 @@
  * ŠTRBINA // GPX v2 — Hlavný modul aplikácie (Zero-Build ES Moduly)
  * ========================================================================== */
 
-import { ASPECTS, DEFAULT_PALETTES, clamp, lerp, rgbToHex, debounce, slugify } from './core/utils.js?v=2.9.2';
+import { ASPECTS, DEFAULT_PALETTES, clamp, lerp, rgbToHex, debounce, slugify } from './core/utils.js?v=2.10';
 import { bus, EVENTS } from './core/events.js';
 import { registry } from './core/registry.js';
 import { saveStoredTracks, loadStoredTracks, clearStoredTracks, savePrefs, loadPrefs } from './core/persistence.js';
-import { gpxStore, parseGpxXml, buildFullTrack } from './core/gpx-store.js?v=2.9.2';
-import { layerStack, BLEND_MODES, LAYER_TYPE_META } from './core/layer-stack.js?v=2.9.2';
-import { stepSlitSimulation, updateBladeEdgeMask } from './core/slit-engine.js?v=2.9.2';
+import { gpxStore, parseGpxXml, buildFullTrack } from './core/gpx-store.js?v=2.10';
+import { layerStack, BLEND_MODES, LAYER_TYPE_META } from './core/layer-stack.js?v=2.10';
+import { stepSlitSimulation, updateBladeEdgeMask } from './core/slit-engine.js?v=2.10';
 import { getScannerMaxCursor } from './core/slit-geometry.js';
-import { Compositor, getExportDimensions } from './core/compositor.js?v=2.9.2';
+import { Compositor, getExportDimensions } from './core/compositor.js?v=2.10';
 import { buildSchemaControls } from './core/ui-builder.js';
 
 import { register as regImpasto } from './modules/brushes/impasto.js';
@@ -18,23 +18,24 @@ import { register as regStretch } from './modules/brushes/stretch.js';
 import { register as regToner } from './modules/brushes/toner.js';
 import { register as regMagnet } from './modules/brushes/magnet.js';
 import { register as regWetInk } from './modules/brushes/wet-ink.js';
-import { register as regIves } from './modules/brushes/ives-fragment.js?v=2.9.2';
-import { register as regRadialToner } from './modules/brushes/radial-toner.js?v=2.9.2';
-import { register as regAngledLinear } from './modules/scanners/angled-linear.js?v=2.9.2';
+import { register as regIves } from './modules/brushes/ives-fragment.js?v=2.10';
+import { register as regRadialToner } from './modules/brushes/radial-toner.js?v=2.10';
+import { register as regAngledLinear } from './modules/scanners/angled-linear.js?v=2.10';
 import { register as regNormalArc } from './modules/scanners/normal-arc.js';
-import { register as regTerrain, terrainLayerPlugin } from './modules/layers/terrain-layer.js?v=2.9.2';
-import { register as regBleed, bleedLayerPlugin } from './modules/layers/bleed-layer.js?v=2.9.2';
-import { register as regPowder, powderLayerPlugin } from './modules/layers/powder-layer.js?v=2.9.2';
+import { register as regTerrain, terrainLayerPlugin } from './modules/layers/terrain-layer.js?v=2.10';
+import { register as regBleed, bleedLayerPlugin } from './modules/layers/bleed-layer.js?v=2.10';
+import { register as regPowder, powderLayerPlugin } from './modules/layers/powder-layer.js?v=2.10';
+import { register as regShapes, getDefaultShapesParams } from './modules/layers/shapes-layer.js?v=2.10';
 import {
   register as regGaze, getDefaultGazeParams, computeGazeAngleDeg,
   resolveGazeTarget, canvasPointToTargetOffset
-} from './modules/layers/gaze-layer.js?v=2.9.2';
+} from './modules/layers/gaze-layer.js?v=2.10';
 
 regImpasto(registry); regStretch(registry); regToner(registry);
 regMagnet(registry); regWetInk(registry);
 regIves(registry); regRadialToner(registry);
 regAngledLinear(registry); regNormalArc(registry);
-regTerrain(registry); regBleed(registry); regPowder(registry); regGaze(registry);
+regTerrain(registry); regBleed(registry); regPowder(registry); regShapes(registry); regGaze(registry);
 
 const app = {
   aspect: 'b1-portrait',
@@ -637,6 +638,7 @@ function renderLayerInspector() {
   else if (layer.type === 'terrain') renderTerrainInspector(layer);
   else if (layer.type === 'bleed') renderBleedInspector(layer);
   else if (layer.type === 'powder') renderPowderInspector(layer);
+  else if (layer.type === 'shapes') renderShapesInspector(layer);
   else if (layer.type === 'image') renderImageInspector(layer);
   else if (layer.type === 'paper') renderPaperInspector(layer);
   else if (layer.type === 'vector') renderVectorInspector(layer);
@@ -1157,6 +1159,299 @@ function renderSlitInspector(layer) {
 }
 
 
+
+
+function renderShapesInspector(layer) {
+  layer.params = { ...getDefaultShapesParams(), ...(layer.params || {}) };
+  const p = layer.params;
+  if (!p.customColors) p.customColors = getDefaultShapesParams().customColors;
+  if (!Array.isArray(p.enabledStops) || p.enabledStops.length !== 4) p.enabledStops = [true, true, true, true];
+
+  const triggerUpdate = () => {
+    compositor.invalidateLayer(layer.id);
+    refreshDisplayPreservingSlits({ refreshLiveSliceIfUncommitted: false }).then(() => {
+      const st = document.getElementById('shapesMetaStatus');
+      const m = compositor.shapesCache.get(layer.id) || compositor.lastShapesMeta;
+      if (st && m) {
+        st.textContent = p.layoutMode === 'non-overlap'
+          ? `Umiestnených ${m.placedCount} / ${m.requestedCount} tvarov bez prieniku`
+          : `Vykreslených ${m.placedCount} tvarov po GPX trase`;
+      }
+    });
+  };
+
+  const triggerDebounced = debounce(triggerUpdate, 75);
+
+  const meta = compositor.shapesCache.get(layer.id) || compositor.lastShapesMeta;
+  const metaTxt = meta
+    ? (p.layoutMode === 'non-overlap'
+      ? `Umiestnených ${meta.placedCount} / ${meta.requestedCount} tvarov bez prieniku`
+      : `Vykreslených ${meta.placedCount} tvarov po GPX trase`)
+    : 'Pilulky a geometrické tvary s objemovým gradientom';
+
+  const gpxMetricOpts = (cur, includeProgress = false) => {
+    const items = [
+      ['manual',    'Manuálne (pevná hodnota)'],
+      ['speed',     'Rýchlosť (GPX km/h)'],
+      ['grade',     'Sklon terénu (%)'],
+      ['ele',       'Nadmorská výška (m)'],
+      ['hr',        'Srdcový tep (HR bpm)'],
+      ['curvature', 'Krivosť zákrut (geometria)'],
+      ['decel',     'Spomalenie Δv (brzdenie)']
+    ];
+    if (includeProgress) items.splice(1, 0, ['progress', 'Priebeh trasy (štart → cieľ)']);
+    return items.map(([v, l]) => `<option value="${v}" ${v === cur ? 'selected' : ''}>${l}</option>`).join('');
+  };
+
+  // Sekcia A: Tvar, Počet & Režim prienikov (a / b / c)
+  const secA = document.createElement('div');
+  secA.className = 'section';
+  secA.innerHTML = `
+    <div class="section-head">
+      <span class="section-title">Tvary, Počet &amp; Prieniky</span>
+      <button id="btnRefreshShapes" class="sm">↺ Prepočítať</button>
+    </div>
+    <div class="mono-small" id="shapesMetaStatus" style="margin-bottom:8px; line-height:1.35;">${escapeHtml(metaTxt)}</div>
+    <div class="control-group">
+      <label class="control-label" style="display:block; margin-bottom:4px;">GPX trasa</label>
+      <select id="shTrackSel">${buildTrackSelectorHtml(p.trackId)}</select>
+    </div>
+    <div class="grid-2" style="margin-bottom:8px;">
+      <div class="control-group">
+        <label class="control-label" style="display:block; margin-bottom:4px;">Typ tvaru</label>
+        <select id="shTypeSel">
+          <option value="pill" ${p.shapeType === 'pill' ? 'selected' : ''}>Pilulka (kapsula)</option>
+          <option value="circle" ${p.shapeType === 'circle' ? 'selected' : ''}>Kruh / Disk</option>
+          <option value="squircle" ${p.shapeType === 'squircle' ? 'selected' : ''}>Zaoblený blok</option>
+          <option value="diamond" ${p.shapeType === 'diamond' ? 'selected' : ''}>Kosoštvorec</option>
+        </select>
+      </div>
+      <div class="control-group">
+        <label class="control-label" style="display:block; margin-bottom:4px;">Orientácia</label>
+        <select id="shOrientSel">
+          <option value="perp" ${p.orientMode === 'perp' ? 'selected' : ''}>Kolmo na trasu</option>
+          <option value="tangent" ${p.orientMode === 'tangent' ? 'selected' : ''}>Pozdĺž trasy</option>
+          <option value="fixed" ${p.orientMode === 'fixed' ? 'selected' : ''}>Pevný uhol (0° = vodorovne)</option>
+          <option value="gpx-spin" ${p.orientMode === 'gpx-spin' ? 'selected' : ''}>Rotácia podľa GPX</option>
+        </select>
+      </div>
+    </div>
+    <div class="control-group">
+      <div class="control-row"><label class="control-label">Uhol / ofset rotácie</label><span class="control-val" id="shAngleVal">${p.fixedAngle}°</span></div>
+      <input type="range" id="shAngle" min="0" max="359" step="1" value="${p.fixedAngle}" />
+    </div>
+    <div class="control-group control-divider">
+      <div class="control-row"><label class="control-label">Počet tvarov</label><span class="control-val" id="shCountVal">${p.count}</span></div>
+      <input type="range" id="shCount" min="2" max="120" step="1" value="${p.count}" />
+    </div>
+    <div class="control-group">
+      <label class="control-label" style="display:block; margin-bottom:4px;">Režim nadväznosti tvarov</label>
+      <select id="shLayoutSel">
+        <option value="overlap" ${p.layoutMode === 'overlap' ? 'selected' : ''}>a) Cez seba (prekrytie)</option>
+        <option value="soft-merge" ${p.layoutMode === 'soft-merge' ? 'selected' : ''}>b) Cez seba so zlúčeným mäkkým prienikom (SDF)</option>
+        <option value="non-overlap" ${p.layoutMode === 'non-overlap' ? 'selected' : ''}>c) Posun po trase bez prieniku</option>
+      </select>
+    </div>
+
+    <div id="shOverlapOpts" class="${p.layoutMode === 'overlap' ? '' : 'hidden'}">
+      <div class="control-group">
+        <label class="control-label" style="display:block; margin-bottom:4px;">Poradie prekrytia</label>
+        <select id="shOrderSel">
+          <option value="start-to-end" ${p.drawOrder !== 'end-to-start' ? 'selected' : ''}>Štart naspodku → Cieľ navrchu</option>
+          <option value="end-to-start" ${p.drawOrder === 'end-to-start' ? 'selected' : ''}>Cieľ naspodku → Štart navrchu</option>
+        </select>
+      </div>
+      <div class="control-group">
+        <div class="control-row"><label class="control-label">Jemný kontaktný tieň pri prekrytí</label><span class="control-val" id="shShadowVal">${p.contactShadow}%</span></div>
+        <input type="range" id="shShadow" min="0" max="100" step="2" value="${p.contactShadow}" />
+      </div>
+    </div>
+
+    <div id="shMergeOpts" class="${p.layoutMode === 'soft-merge' ? '' : 'hidden'}">
+      <div class="control-group">
+        <div class="control-row"><label class="control-label">Sila mäkkého zlúčenia prieniku</label><span class="control-val" id="shMergeVal">${p.mergeSmoothness} px</span></div>
+        <input type="range" id="shMerge" min="4" max="120" step="2" value="${p.mergeSmoothness}" />
+      </div>
+    </div>
+
+    <div id="shNonOverlapOpts" class="${p.layoutMode === 'non-overlap' ? '' : 'hidden'}">
+      <div class="control-group">
+        <div class="control-row"><label class="control-label">Odstup medzi tvarmi (0 px = dotyk)</label><span class="control-val" id="shGapVal">${p.shapeGap} px</span></div>
+        <input type="range" id="shGap" min="0" max="48" step="1" value="${p.shapeGap}" />
+      </div>
+      <label class="check-row"><input type="checkbox" id="shPackTight" ${p.packTight ? 'checked' : ''} />Ukladať natesno za sebou od štartu</label>
+    </div>
+  `;
+  el.layerInspector.appendChild(secA);
+
+  secA.querySelector('#btnRefreshShapes').addEventListener('click', triggerUpdate);
+  secA.querySelector('#shTrackSel').addEventListener('change', (e) => { p.trackId = e.target.value || null; triggerUpdate(); });
+  secA.querySelector('#shTypeSel').addEventListener('change', (e) => { p.shapeType = e.target.value; renderLayerInspector(); triggerUpdate(); });
+  secA.querySelector('#shOrientSel').addEventListener('change', (e) => { p.orientMode = e.target.value; triggerUpdate(); });
+  secA.querySelector('#shAngle').addEventListener('input', (e) => { p.fixedAngle = +e.target.value; secA.querySelector('#shAngleVal').textContent = `${p.fixedAngle}°`; triggerDebounced(); });
+  secA.querySelector('#shCount').addEventListener('input', (e) => { p.count = +e.target.value; secA.querySelector('#shCountVal').textContent = `${p.count}`; triggerDebounced(); });
+  secA.querySelector('#shLayoutSel').addEventListener('change', (e) => {
+    p.layoutMode = e.target.value;
+    secA.querySelector('#shOverlapOpts').classList.toggle('hidden', p.layoutMode !== 'overlap');
+    secA.querySelector('#shMergeOpts').classList.toggle('hidden', p.layoutMode !== 'soft-merge');
+    secA.querySelector('#shNonOverlapOpts').classList.toggle('hidden', p.layoutMode !== 'non-overlap');
+    triggerUpdate();
+  });
+  secA.querySelector('#shOrderSel').addEventListener('change', (e) => { p.drawOrder = e.target.value; triggerUpdate(); });
+  secA.querySelector('#shShadow').addEventListener('input', (e) => { p.contactShadow = +e.target.value; secA.querySelector('#shShadowVal').textContent = `${p.contactShadow}%`; triggerDebounced(); });
+  secA.querySelector('#shMerge').addEventListener('input', (e) => { p.mergeSmoothness = +e.target.value; secA.querySelector('#shMergeVal').textContent = `${p.mergeSmoothness} px`; triggerDebounced(); });
+  secA.querySelector('#shGap').addEventListener('input', (e) => { p.shapeGap = +e.target.value; secA.querySelector('#shGapVal').textContent = `${p.shapeGap} px`; triggerDebounced(); });
+  secA.querySelector('#shPackTight').addEventListener('change', (e) => { p.packTight = e.target.checked; triggerUpdate(); });
+
+  // Sekcia B: Veľkosť tvarov (manuálne + GPX modulácia)
+  const secB = document.createElement('div');
+  secB.className = 'section';
+  secB.innerHTML = `
+    <div class="section-head"><span class="section-title">Veľkosť &amp; GPX Modulácia</span></div>
+    <div class="control-group">
+      <div class="control-row"><label class="control-label">Základná hrúbka / veľkosť</label><span class="control-val" id="shBaseSizeVal">${p.baseSize} px</span></div>
+      <input type="range" id="shBaseSize" min="14" max="320" step="2" value="${p.baseSize}" />
+    </div>
+    <div class="control-group ${p.shapeType === 'circle' ? 'hidden' : ''}">
+      <div class="control-row"><label class="control-label">Pomer dĺžky k hrúbke (pilulka)</label><span class="control-val" id="shAspectVal">${p.aspectRatio}%</span></div>
+      <input type="range" id="shAspect" min="100" max="520" step="5" value="${p.aspectRatio}" />
+    </div>
+    <div class="control-group control-divider">
+      <label class="control-label" style="display:block; margin-bottom:4px;">Veľkosť tvarov riadi GPX metrika</label>
+      <select id="shSizeMetric">${gpxMetricOpts(p.sizeMetric, false)}</select>
+    </div>
+    <div id="shSizeGpxWrap" class="${p.sizeMetric === 'manual' ? 'hidden' : ''}">
+      <div class="control-group">
+        <label class="control-label" style="display:block; margin-bottom:4px;">Čo má GPX metrika meniť</label>
+        <select id="shSizeTarget">
+          <option value="length" ${p.sizeTarget === 'length' ? 'selected' : ''}>Iba dĺžku pilulky (rovnaká hrúbka)</option>
+          <option value="both" ${p.sizeTarget === 'both' ? 'selected' : ''}>Celkovú veľkosť (dĺžku aj hrúbku)</option>
+          <option value="thickness" ${p.sizeTarget === 'thickness' ? 'selected' : ''}>Iba hrúbku tvaru</option>
+        </select>
+      </div>
+      <div class="control-group">
+        <div class="control-row"><label class="control-label">Sila vplyvu GPX na veľkosť</label><span class="control-val" id="shSizeDepthVal">${p.sizeDepth}%</span></div>
+        <input type="range" id="shSizeDepth" min="0" max="100" step="2" value="${p.sizeDepth}" />
+      </div>
+    </div>
+  `;
+  el.layerInspector.appendChild(secB);
+
+  secB.querySelector('#shBaseSize').addEventListener('input', (e) => { p.baseSize = +e.target.value; secB.querySelector('#shBaseSizeVal').textContent = `${p.baseSize} px`; triggerDebounced(); });
+  secB.querySelector('#shAspect').addEventListener('input', (e) => { p.aspectRatio = +e.target.value; secB.querySelector('#shAspectVal').textContent = `${p.aspectRatio}%`; triggerDebounced(); });
+  secB.querySelector('#shSizeMetric').addEventListener('change', (e) => {
+    p.sizeMetric = e.target.value;
+    secB.querySelector('#shSizeGpxWrap').classList.toggle('hidden', p.sizeMetric === 'manual');
+    triggerUpdate();
+  });
+  secB.querySelector('#shSizeTarget').addEventListener('change', (e) => { p.sizeTarget = e.target.value; triggerUpdate(); });
+  secB.querySelector('#shSizeDepth').addEventListener('input', (e) => { p.sizeDepth = +e.target.value; secB.querySelector('#shSizeDepthVal').textContent = `${p.sizeDepth}%`; triggerDebounced(); });
+
+  // Sekcia C: Vnútorný gradient, 3D objem & paleta farieb
+  const secC = document.createElement('div');
+  secC.className = 'section';
+  const cc = p.customColors;
+  const en = p.enabledStops;
+  secC.innerHTML = `
+    <div class="section-head"><span class="section-title">Vnútorný gradient &amp; Paleta</span></div>
+    <div class="control-group">
+      <label class="control-label" style="display:block; margin-bottom:4px;">Štýl vnútorného gradientu</label>
+      <select id="shGradStyle">
+        <option value="mesh-glow" ${p.gradientStyle === 'mesh-glow' ? 'selected' : ''}>Objemový mesh &amp; žiara (airbrush)</option>
+        <option value="linear-along" ${p.gradientStyle === 'linear-along' ? 'selected' : ''}>Lineárny pozdĺž tvaru</option>
+        <option value="linear-across" ${p.gradientStyle === 'linear-across' ? 'selected' : ''}>Lineárny naprieč tvarom</option>
+        <option value="radial-core" ${p.gradientStyle === 'radial-core' ? 'selected' : ''}>Radiálny od stredu k okraju</option>
+      </select>
+    </div>
+    <div class="control-group">
+      <label class="control-label" style="display:block; margin-bottom:4px;">Vnútorný gradient riadi GPX</label>
+      <select id="shGradMetric">${gpxMetricOpts(p.gradMetric, true)}</select>
+    </div>
+    <div class="control-group">
+      <div class="control-row"><label class="control-label">Rozsah palety vnútri tvaru</label><span class="control-val" id="shGradSpreadVal">${p.gradSpread}%</span></div>
+      <input type="range" id="shGradSpread" min="15" max="100" step="2" value="${p.gradSpread}" />
+    </div>
+    <div class="control-group">
+      <div class="control-row"><label class="control-label">Posun fázového gradientu</label><span class="control-val" id="shGradShiftVal">${p.gradShift}%</span></div>
+      <input type="range" id="shGradShift" min="0" max="100" step="1" value="${p.gradShift}" />
+    </div>
+    <div class="control-group">
+      <div class="control-row"><label class="control-label">Vnútorná žiara (ohnisko)</label><span class="control-val" id="shGlowVal">${p.innerGlow}%</span></div>
+      <input type="range" id="shGlow" min="0" max="100" step="2" value="${p.innerGlow}" />
+    </div>
+    <div class="control-group">
+      <div class="control-row"><label class="control-label">3D plastickosť &amp; okrajový lesk</label><span class="control-val" id="shVolVal">${p.volume3D}%</span></div>
+      <input type="range" id="shVol" min="0" max="100" step="2" value="${p.volume3D}" />
+    </div>
+    <div class="control-group">
+      <div class="control-row"><label class="control-label">Jemné airbrush / riso zrno</label><span class="control-val" id="shGrainVal">${p.grain}%</span></div>
+      <input type="range" id="shGrain" min="0" max="100" step="2" value="${p.grain}" />
+    </div>
+
+    <div class="control-divider">
+      <div class="palette-grid" id="shPaletteGrid">
+        ${Object.keys(DEFAULT_PALETTES).map(k => {
+          const pal = DEFAULT_PALETTES[k];
+          return `<button class="palette-btn ${p.palette === k ? 'active' : ''}" data-pal="${k}"><div class="palette-swatches"><span style="background:${rgbToHex(pal.bg)}"></span><span style="background:${rgbToHex(pal.stops[0])}"></span><span style="background:${rgbToHex(pal.stops[1])}"></span><span style="background:${rgbToHex(pal.stops[2])}"></span></div><span class="palette-name">${pal.name}</span></button>`;
+        }).join('')}
+        <button class="palette-btn ${p.palette === 'custom' ? 'active' : ''}" data-pal="custom"><div class="palette-swatches" id="shCustomSwatch"><span style="background:${cc.bg}"></span><span style="background:${cc.c0}"></span><span style="background:${cc.c1}"></span><span style="background:${cc.c2}"></span></div><span class="palette-name">Vlastná</span></button>
+      </div>
+      <div class="control-row" style="margin-top:6px; margin-bottom:2px;"><span class="control-label">Uzly palety tvarov</span><span class="mono-small">klik na názov = zap/vyp</span></div>
+      <div class="custom-colors-grid" id="shColorsGrid">
+        <div class="color-slot"><input type="color" id="shBg" value="${cc.bg}" /><span>Papier</span></div>
+        ${['Farba 1', 'Farba 2', 'Farba 3', 'Farba 4'].map((lbl, idx) => `<div class="color-slot ${en[idx] ? '' : 'off'}" data-stop-slot="${idx}"><input type="color" id="shC${idx}" value="${cc['c' + idx]}" /><button type="button" class="color-toggle ${en[idx] ? 'active' : ''}" data-stop="${idx}"><span class="stop-dot"></span>${lbl}</button></div>`).join('')}
+      </div>
+    </div>
+  `;
+  el.layerInspector.appendChild(secC);
+
+  secC.querySelector('#shGradStyle').addEventListener('change', (e) => { p.gradientStyle = e.target.value; triggerUpdate(); });
+  secC.querySelector('#shGradMetric').addEventListener('change', (e) => { p.gradMetric = e.target.value; triggerUpdate(); });
+  secC.querySelector('#shGradSpread').addEventListener('input', (e) => { p.gradSpread = +e.target.value; secC.querySelector('#shGradSpreadVal').textContent = `${p.gradSpread}%`; triggerDebounced(); });
+  secC.querySelector('#shGradShift').addEventListener('input', (e) => { p.gradShift = +e.target.value; secC.querySelector('#shGradShiftVal').textContent = `${p.gradShift}%`; triggerDebounced(); });
+  secC.querySelector('#shGlow').addEventListener('input', (e) => { p.innerGlow = +e.target.value; secC.querySelector('#shGlowVal').textContent = `${p.innerGlow}%`; triggerDebounced(); });
+  secC.querySelector('#shVol').addEventListener('input', (e) => { p.volume3D = +e.target.value; secC.querySelector('#shVolVal').textContent = `${p.volume3D}%`; triggerDebounced(); });
+  secC.querySelector('#shGrain').addEventListener('input', (e) => { p.grain = +e.target.value; secC.querySelector('#shGrainVal').textContent = `${p.grain}%`; triggerDebounced(); });
+
+  secC.querySelector('#shPaletteGrid').addEventListener('click', (e) => {
+    const btn = e.target.closest('.palette-btn'); if (!btn) return;
+    p.palette = btn.dataset.pal;
+    if (p.palette !== 'custom') {
+      const pal = DEFAULT_PALETTES[p.palette];
+      p.customColors = { bg: rgbToHex(pal.bg), c0: rgbToHex(pal.stops[0]), c1: rgbToHex(pal.stops[1]), c2: rgbToHex(pal.stops[2]), c3: rgbToHex(pal.stops[3]) };
+    }
+    renderLayerInspector(); triggerUpdate();
+  });
+
+  ['shBg', 'shC0', 'shC1', 'shC2', 'shC3'].forEach(cid => {
+    secC.querySelector(`#${cid}`).addEventListener('input', () => {
+      p.customColors = {
+        bg: secC.querySelector('#shBg').value, c0: secC.querySelector('#shC0').value,
+        c1: secC.querySelector('#shC1').value, c2: secC.querySelector('#shC2').value, c3: secC.querySelector('#shC3').value
+      };
+      p.palette = 'custom';
+      const paper = layerStack.getPaperLayer();
+      if (paper && cid === 'shBg') {
+        paper.params.color = p.customColors.bg;
+        compositor.invalidateLayer(paper.id);
+        refreshDisplayPreservingSlits({ refreshLiveSliceIfUncommitted: false });
+        return;
+      }
+      secC.querySelectorAll('.palette-btn').forEach(b => b.classList.toggle('active', b.dataset.pal === 'custom'));
+      const spans = secC.querySelectorAll('#shCustomSwatch span');
+      [p.customColors.bg, p.customColors.c0, p.customColors.c1, p.customColors.c2].forEach((col, i) => { if (spans[i]) spans[i].style.background = col; });
+      triggerDebounced();
+    });
+  });
+
+  secC.querySelector('#shColorsGrid').addEventListener('click', (e) => {
+    const btn = e.target.closest('.color-toggle'); if (!btn) return;
+    const idx = Number(btn.dataset.stop);
+    if (p.enabledStops[idx] && p.enabledStops.filter(Boolean).length <= 1) { showToast('Aspoň jedna farba musí zostať zapnutá.'); return; }
+    p.enabledStops[idx] = !p.enabledStops[idx];
+    renderLayerInspector(); triggerUpdate();
+  });
+}
 
 function renderPowderInspector(layer) {
   const sec = document.createElement('div');
