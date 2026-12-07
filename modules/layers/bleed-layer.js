@@ -11,7 +11,7 @@
 import {
   DEFAULT_PALETTES, clamp, lerp, smoothstep, hexToRgb,
   sampleColorStops, getPointMetricNorm, valNoise2D, posterGrain
-} from '../../core/utils.js?v=2.10.1';
+} from '../../core/utils.js?v=2.12';
 
 const INF = 1e20;
 

@@ -3,9 +3,10 @@
  * ========================================================================== */
 
 import { bus, EVENTS } from './events.js';
-import { createId, deepClone, DEFAULT_PALETTES, rgbToHex } from './utils.js?v=2.10.1';
-import { getDefaultGazeParams } from '../modules/layers/gaze-layer.js?v=2.10.1';
-import { getDefaultShapesParams } from '../modules/layers/shapes-layer.js?v=2.10.1';
+import { createId, deepClone, DEFAULT_PALETTES, rgbToHex } from './utils.js?v=2.12';
+import { getDefaultGazeParams } from '../modules/layers/gaze-layer.js?v=2.12';
+import { getDefaultShapesParams } from '../modules/layers/shapes-layer.js?v=2.12';
+import { getDefaultVectorParams } from '../modules/layers/vector-renderer.js?v=2.12';
 
 export const BLEND_MODES = [
   { value: 'source-over', label: 'Normálny (source-over)' },
@@ -117,7 +118,7 @@ export function createLayer(type, overrides = {}) {
     };
   } else if (type === 'vector') {
     base.opacity = 22;
-    base.params = { trackId: null, lineWidth: 1.5, colorMode: 'auto', color: '#18181b', showMarkers: true };
+    base.params = getDefaultVectorParams();
   } else if (type === 'footer') {
     base.params = { trackId: null, customTitle: '', showStats: true };
   }

@@ -8,18 +8,19 @@
 import {
   ASPECTS, DEFAULT_PALETTES, clamp, hexToRgb, isDarkColor,
   sampleColorStops, getPointMetricNorm, fastNoise, slugify
-} from './utils.js?v=2.10.1';
+} from './utils.js?v=2.12';
 import { registry } from './registry.js';
-import { createSlitSimulation, stepSlitSimulation } from './slit-engine.js?v=2.10.1';
+import { createSlitSimulation, stepSlitSimulation } from './slit-engine.js?v=2.12';
 import { getScannerMaxCursor } from './slit-geometry.js';
-import { renderTerrainLayerToCanvas } from '../modules/layers/terrain-layer.js?v=2.10.1';
-import { renderBleedLayerToCanvas } from '../modules/layers/bleed-layer.js?v=2.10.1';
-import { renderPowderLayerToCanvas, renderPowderLayerAsync } from '../modules/layers/powder-layer.js?v=2.10.1';
-import { renderShapesLayerToCanvas, renderShapesLayerAsync } from '../modules/layers/shapes-layer.js?v=2.10.1';
+import { renderTerrainLayerToCanvas } from '../modules/layers/terrain-layer.js?v=2.12';
+import { renderBleedLayerToCanvas } from '../modules/layers/bleed-layer.js?v=2.12';
+import { renderPowderLayerToCanvas, renderPowderLayerAsync } from '../modules/layers/powder-layer.js?v=2.12';
+import { renderShapesLayerToCanvas, renderShapesLayerAsync } from '../modules/layers/shapes-layer.js?v=2.12';
+import { renderVectorLayerToCtx } from '../modules/layers/vector-renderer.js?v=2.12';
 import {
   renderGazeLayerToCanvas, renderGazeLayerAsync,
   drawGazeTargetReticle, resolveGazeTarget
-} from '../modules/layers/gaze-layer.js?v=2.10.1';
+} from '../modules/layers/gaze-layer.js?v=2.12';
 
 const imageCache = new Map();
 
@@ -163,33 +164,7 @@ export function paintBuffersToCanvas(paintR, paintG, paintB, paintA, W, H, reuse
 }
 
 export function drawVectorLayer(ctx, W, H, points, layer, darkBg) {
-  if (!points || points.length < 2) return;
-  const p = layer.params || {};
-  const unit = Math.min(W, H) / 848;
-  const strokeCol = p.colorMode === 'custom'
-    ? (p.color || '#18181b')
-    : (darkBg ? 'rgba(244,246,250,0.92)' : 'rgba(18,20,24,0.90)');
-
-  ctx.save();
-  ctx.globalAlpha = clamp((layer.opacity ?? 22) / 100, 0, 1);
-  ctx.globalCompositeOperation = layer.blendMode || 'source-over';
-  ctx.lineCap = 'round';
-  ctx.lineJoin = 'round';
-  ctx.lineWidth = Math.max(1, (p.lineWidth ?? 1.5) * unit);
-  ctx.strokeStyle = strokeCol;
-
-  ctx.beginPath();
-  ctx.moveTo(points[0].cx, points[0].cy);
-  for (let i = 1; i < points.length; i++) ctx.lineTo(points[i].cx, points[i].cy);
-  ctx.stroke();
-
-  if (p.showMarkers !== false) {
-    const p0 = points[0], p1 = points[points.length - 1];
-    ctx.fillStyle = strokeCol;
-    ctx.beginPath(); ctx.arc(p0.cx, p0.cy, 3.2 * unit, 0, Math.PI * 2); ctx.fill();
-    ctx.beginPath(); ctx.arc(p1.cx, p1.cy, 4.2 * unit, 0, Math.PI * 2); ctx.stroke();
-  }
-  ctx.restore();
+  renderVectorLayerToCtx(ctx, W, H, points, layer, darkBg);
 }
 
 export function drawFooterLayer(ctx, W, H, track, transform, primarySlit, layer, darkBg) {
@@ -273,7 +248,7 @@ export function getExportDimensions(aspectKey, exportPreset) {
 function runSlitInWorkerOrFallback(job, onProgress, isCancelled) {
   return new Promise((resolve, reject) => {
     let worker = null;
-    try { worker = new Worker(new URL('./export-worker.js?v=2.10.1', import.meta.url), { type: 'module' }); }
+    try { worker = new Worker(new URL('./export-worker.js?v=2.12', import.meta.url), { type: 'module' }); }
     catch (_err) { worker = null; }
 
     if (worker) {

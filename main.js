@@ -2,34 +2,35 @@
  * ŠTRBINA // GPX v2 — Hlavný modul aplikácie (Zero-Build ES Moduly)
  * ========================================================================== */
 
-import { ASPECTS, DEFAULT_PALETTES, clamp, lerp, rgbToHex, debounce, slugify } from './core/utils.js?v=2.10.1';
+import { ASPECTS, DEFAULT_PALETTES, clamp, lerp, rgbToHex, debounce, slugify } from './core/utils.js?v=2.12';
 import { bus, EVENTS } from './core/events.js';
 import { registry } from './core/registry.js';
 import { saveStoredTracks, loadStoredTracks, clearStoredTracks, savePrefs, loadPrefs } from './core/persistence.js';
-import { gpxStore, parseGpxXml, buildFullTrack } from './core/gpx-store.js?v=2.10.1';
-import { layerStack, BLEND_MODES, LAYER_TYPE_META } from './core/layer-stack.js?v=2.10.1';
-import { stepSlitSimulation, updateBladeEdgeMask } from './core/slit-engine.js?v=2.10.1';
+import { gpxStore, parseGpxXml, buildFullTrack } from './core/gpx-store.js?v=2.12';
+import { layerStack, BLEND_MODES, LAYER_TYPE_META } from './core/layer-stack.js?v=2.12';
+import { stepSlitSimulation, updateBladeEdgeMask } from './core/slit-engine.js?v=2.12';
 import { getScannerMaxCursor } from './core/slit-geometry.js';
-import { Compositor, getExportDimensions } from './core/compositor.js?v=2.10.1';
+import { Compositor, getExportDimensions } from './core/compositor.js?v=2.12';
 import { buildSchemaControls } from './core/ui-builder.js';
 
 import { register as regImpasto } from './modules/brushes/impasto.js';
 import { register as regStretch } from './modules/brushes/stretch.js';
-import { register as regToner } from './modules/brushes/toner.js?v=2.10.1';
+import { register as regToner } from './modules/brushes/toner.js?v=2.12';
 import { register as regMagnet } from './modules/brushes/magnet.js';
 import { register as regWetInk } from './modules/brushes/wet-ink.js';
-import { register as regIves } from './modules/brushes/ives-fragment.js?v=2.10.1';
-import { register as regRadialToner } from './modules/brushes/radial-toner.js?v=2.10.1';
-import { register as regAngledLinear } from './modules/scanners/angled-linear.js?v=2.10.1';
+import { register as regIves } from './modules/brushes/ives-fragment.js?v=2.12';
+import { register as regRadialToner } from './modules/brushes/radial-toner.js?v=2.12';
+import { register as regAngledLinear } from './modules/scanners/angled-linear.js?v=2.12';
 import { register as regNormalArc } from './modules/scanners/normal-arc.js';
-import { register as regTerrain, terrainLayerPlugin } from './modules/layers/terrain-layer.js?v=2.10.1';
-import { register as regBleed, bleedLayerPlugin } from './modules/layers/bleed-layer.js?v=2.10.1';
-import { register as regPowder, powderLayerPlugin } from './modules/layers/powder-layer.js?v=2.10.1';
-import { register as regShapes, getDefaultShapesParams } from './modules/layers/shapes-layer.js?v=2.10.1';
+import { register as regTerrain, terrainLayerPlugin } from './modules/layers/terrain-layer.js?v=2.12';
+import { register as regBleed, bleedLayerPlugin } from './modules/layers/bleed-layer.js?v=2.12';
+import { register as regPowder, powderLayerPlugin } from './modules/layers/powder-layer.js?v=2.12';
+import { register as regShapes, getDefaultShapesParams } from './modules/layers/shapes-layer.js?v=2.12';
+import { getDefaultVectorParams } from './modules/layers/vector-renderer.js?v=2.12';
 import {
   register as regGaze, getDefaultGazeParams, computeGazeAngleDeg,
   resolveGazeTarget, canvasPointToTargetOffset
-} from './modules/layers/gaze-layer.js?v=2.10.1';
+} from './modules/layers/gaze-layer.js?v=2.12';
 
 regImpasto(registry); regStretch(registry); regToner(registry);
 regMagnet(registry); regWetInk(registry);
@@ -1625,21 +1626,196 @@ function renderPaperInspector(layer) {
 }
 
 function renderVectorInspector(layer) {
-  const sec = document.createElement('div'); sec.className = 'section'; const p = layer.params;
+  layer.params = { ...getDefaultVectorParams(), ...(layer.params || {}) };
+  const p = layer.params;
+  const redraw = () => compositor.composeToDisplay(displayCtx, true);
+
+  // Sekcia A: Základné nastavenie vektorovej stopy
+  const sec = document.createElement('div');
+  sec.className = 'section';
   sec.innerHTML = `
     <div class="section-head"><span class="section-title">Vektorová stopa</span></div>
     <div class="control-group"><label class="control-label" style="display:block; margin-bottom:4px;">GPX trasa</label><select id="vecTrackSel">${buildTrackSelectorHtml(p.trackId)}</select></div>
-    <div class="control-group"><div class="control-row"><label class="control-label">Hrúbka čiary</label><span class="control-val" id="vecWidthVal">${p.lineWidth ?? 1.5} px</span></div><input type="range" id="vecWidthInp" min="0.5" max="8" step="0.25" value="${p.lineWidth ?? 1.5}" /></div>
+    <div class="control-group"><div class="control-row"><label class="control-label">Hrúbka čiary</label><span class="control-val" id="vecWidthVal">${p.lineWidth ?? 1.5} px</span></div><input type="range" id="vecWidthInp" min="0.4" max="8" step="0.1" value="${p.lineWidth ?? 1.5}" /></div>
     <div class="control-group"><div class="control-row"><label class="control-label">Režim farby</label><select id="vecColorMode" style="width:140px;"><option value="auto" ${p.colorMode !== 'custom' ? 'selected' : ''}>Auto kontrast</option><option value="custom" ${p.colorMode === 'custom' ? 'selected' : ''}>Vlastná farba</option></select></div>
     <div class="control-row ${p.colorMode === 'custom' ? '' : 'hidden'}" id="vecColorRow"><label class="control-label">Farba čiary</label><input type="color" id="vecColorInp" value="${p.color || '#18181b'}" style="width:48px;height:24px;" /></div></div>
     <label class="check-row"><input type="checkbox" id="vecMarkers" ${p.showMarkers !== false ? 'checked' : ''} />Zobraziť značky štartu a cieľa</label>
   `;
   el.layerInspector.appendChild(sec);
-  sec.querySelector('#vecTrackSel').addEventListener('change', (e) => { p.trackId = e.target.value || null; compositor.composeToDisplay(displayCtx, true); });
-  sec.querySelector('#vecWidthInp').addEventListener('input', (e) => { p.lineWidth = Number(e.target.value); sec.querySelector('#vecWidthVal').textContent = `${p.lineWidth} px`; compositor.composeToDisplay(displayCtx, true); });
-  sec.querySelector('#vecColorMode').addEventListener('change', (e) => { p.colorMode = e.target.value; sec.querySelector('#vecColorRow').classList.toggle('hidden', p.colorMode !== 'custom'); compositor.composeToDisplay(displayCtx, true); });
-  sec.querySelector('#vecColorInp').addEventListener('input', (e) => { p.color = e.target.value; compositor.composeToDisplay(displayCtx, true); });
-  sec.querySelector('#vecMarkers').addEventListener('change', (e) => { p.showMarkers = e.target.checked; compositor.composeToDisplay(displayCtx, true); });
+
+  sec.querySelector('#vecTrackSel').addEventListener('change', (e) => { p.trackId = e.target.value || null; redraw(); });
+  sec.querySelector('#vecWidthInp').addEventListener('input', (e) => { p.lineWidth = Number(e.target.value); sec.querySelector('#vecWidthVal').textContent = `${p.lineWidth} px`; redraw(); });
+  sec.querySelector('#vecColorMode').addEventListener('change', (e) => { p.colorMode = e.target.value; sec.querySelector('#vecColorRow').classList.toggle('hidden', p.colorMode !== 'custom'); redraw(); });
+  sec.querySelector('#vecColorInp').addEventListener('input', (e) => { p.color = e.target.value; redraw(); });
+  sec.querySelector('#vecMarkers').addEventListener('change', (e) => { p.showMarkers = e.target.checked; redraw(); });
+
+  // Sekcia B: Trhanie linky rýchlosťou (Morseovka brzdenia a akcelerácie)
+  const isDynamicLine = (p.lineStyle === 'speed-morse' || p.lineStyle === 'speed-grain');
+  const secM = document.createElement('div');
+  secM.className = 'section';
+  secM.innerHTML = `
+    <div class="section-head"><span class="section-title">Kontinuita linky (Morseovka)</span></div>
+    <div class="control-group">
+      <label class="control-label" style="display:block; margin-bottom:4px;">Štýl vykreslenia linky</label>
+      <select id="vecLineStyle">
+        <option value="solid" ${p.lineStyle === 'solid' ? 'selected' : ''}>Klasická spojitá čiara</option>
+        <option value="speed-morse" ${p.lineStyle === 'speed-morse' ? 'selected' : ''}>Trhaná rýchlosťou (morseovka brzdenia)</option>
+        <option value="speed-grain" ${p.lineStyle === 'speed-grain' ? 'selected' : ''}>Zrnitá linka (husté brzdenie ↔ riedka rýchlosť)</option>
+        <option value="none" ${p.lineStyle === 'none' ? 'selected' : ''}>Bez linky (iba nonius / značky)</option>
+      </select>
+    </div>
+    <div id="vecMorseControls" class="${isDynamicLine ? '' : 'hidden'}">
+      <div class="control-group">
+        <div class="control-row"><label class="control-label">Miera trhania pri vysokej rýchlosti</label><span class="control-val" id="vecTearVal">${p.tearStrength}%</span></div>
+        <input type="range" id="vecTearInp" min="0" max="100" step="2" value="${p.tearStrength}" />
+      </div>
+      <div class="control-group">
+        <div class="control-row"><label class="control-label">Dĺžka segmentov &amp; medzier</label><span class="control-val" id="vecSegScaleVal">${p.segmentScale}%</span></div>
+        <input type="range" id="vecSegScaleInp" min="35" max="250" step="5" value="${p.segmentScale}" />
+      </div>
+      <div class="control-group">
+        <div class="control-row"><label class="control-label">Zhustenie v brzdných zónach Δv</label><span class="control-val" id="vecBrakeVal">${p.brakeSolidify}%</span></div>
+        <input type="range" id="vecBrakeInp" min="0" max="100" step="2" value="${p.brakeSolidify}" />
+      </div>
+      <div class="control-group">
+        <div class="control-row"><label class="control-label">Miznutie linky pri max. rýchlosti</label><span class="control-val" id="vecVanishVal">${p.vanishAtMax}%</span></div>
+        <input type="range" id="vecVanishInp" min="0" max="100" step="2" value="${p.vanishAtMax}" />
+      </div>
+    </div>
+  `;
+  el.layerInspector.appendChild(secM);
+
+  secM.querySelector('#vecLineStyle').addEventListener('change', (e) => {
+    p.lineStyle = e.target.value;
+    secM.querySelector('#vecMorseControls').classList.toggle('hidden', p.lineStyle !== 'speed-morse' && p.lineStyle !== 'speed-grain');
+    redraw();
+  });
+  secM.querySelector('#vecTearInp').addEventListener('input', (e) => { p.tearStrength = +e.target.value; secM.querySelector('#vecTearVal').textContent = `${p.tearStrength}%`; redraw(); });
+  secM.querySelector('#vecSegScaleInp').addEventListener('input', (e) => { p.segmentScale = +e.target.value; secM.querySelector('#vecSegScaleVal').textContent = `${p.segmentScale}%`; redraw(); });
+  secM.querySelector('#vecBrakeInp').addEventListener('input', (e) => { p.brakeSolidify = +e.target.value; secM.querySelector('#vecBrakeVal').textContent = `${p.brakeSolidify}%`; redraw(); });
+  secM.querySelector('#vecVanishInp').addEventListener('input', (e) => { p.vanishAtMax = +e.target.value; secM.querySelector('#vecVanishVal').textContent = `${p.vanishAtMax}%`; redraw(); });
+
+  // Sekcia C: Nonius (mikroskopická časová stupnica na trase)
+  const secV = document.createElement('div');
+  secV.className = 'section';
+  secV.innerHTML = `
+    <div class="section-head"><span class="section-title">Nonius (stupnica času)</span></div>
+    <label class="check-row" style="margin-top:0; margin-bottom:8px;">
+      <input type="checkbox" id="vecVernierOn" ${p.vernierEnabled ? 'checked' : ''} />
+      Zobraziť kolmé časové rysky (nonius)
+    </label>
+    <div id="vecVernierControls" class="${p.vernierEnabled ? '' : 'hidden'}">
+      <div class="control-group">
+        <div class="control-row"><label class="control-label">Interval rysiek (čas)</label><span class="control-val" id="vecVerIntVal">${Number(p.vernierInterval).toFixed(1)} s</span></div>
+        <input type="range" id="vecVerIntInp" min="0.5" max="10" step="0.5" value="${p.vernierInterval}" />
+      </div>
+      <div class="control-group">
+        <div class="control-row"><label class="control-label">Dĺžka rysky</label><span class="control-val" id="vecVerLenVal">${p.vernierLength} px</span></div>
+        <input type="range" id="vecVerLenInp" min="1.5" max="24" step="0.5" value="${p.vernierLength}" />
+      </div>
+      <div class="control-group">
+        <div class="control-row"><label class="control-label">Hrúbka rysky (hairline)</label><span class="control-val" id="vecVerWVal">${p.vernierWidth} px</span></div>
+        <input type="range" id="vecVerWInp" min="0.25" max="2.5" step="0.05" value="${p.vernierWidth}" />
+      </div>
+      <div class="grid-2" style="margin-bottom:8px;">
+        <div class="control-group">
+          <label class="control-label" style="display:block; margin-bottom:4px;">Strana rysiek</label>
+          <select id="vecVerSide">
+            <option value="both" ${p.vernierSide === 'both' ? 'selected' : ''}>Obojstranne (kríž)</option>
+            <option value="left" ${p.vernierSide === 'left' ? 'selected' : ''}>Iba zľava</option>
+            <option value="right" ${p.vernierSide === 'right' ? 'selected' : ''}>Iba sprava</option>
+            <option value="outside" ${p.vernierSide === 'outside' ? 'selected' : ''}>Vonkajšia strana zákrut</option>
+          </select>
+        </div>
+        <div class="control-group">
+          <label class="control-label" style="display:block; margin-bottom:4px;">Hlavná ryska</label>
+          <select id="vecVerMajor">
+            <option value="0" ${Number(p.vernierMajorEvery) === 0 ? 'selected' : ''}>Rovnaké rysky</option>
+            <option value="5" ${Number(p.vernierMajorEvery) === 5 ? 'selected' : ''}>Každá 5. (predĺžená)</option>
+            <option value="10" ${Number(p.vernierMajorEvery) === 10 ? 'selected' : ''}>Každá 10. (predĺžená)</option>
+          </select>
+        </div>
+      </div>
+      <div class="control-group">
+        <div class="control-row"><label class="control-label">Relatívne krytie noniusu</label><span class="control-val" id="vecVerOpVal">${p.vernierOpacity}%</span></div>
+        <input type="range" id="vecVerOpInp" min="10" max="100" step="2" value="${p.vernierOpacity}" />
+      </div>
+
+      <div class="control-divider">
+        <div class="control-group">
+          <label class="control-label" style="display:block; margin-bottom:4px;">Mikroskopické kóty (JetBrains Mono)</label>
+          <select id="vecVerLabelMode">
+            <option value="none" ${p.vernierLabelMode === 'none' ? 'selected' : ''}>Bez kót (iba rysky)</option>
+            <option value="time" ${p.vernierLabelMode === 'time' ? 'selected' : ''}>Čas (MM:SS od štartu)</option>
+            <option value="distance" ${p.vernierLabelMode === 'distance' ? 'selected' : ''}>Kilometre (0.00 km)</option>
+            <option value="speed" ${p.vernierLabelMode === 'speed' ? 'selected' : ''}>Rýchlosť (km/h)</option>
+            <option value="ele" ${p.vernierLabelMode === 'ele' ? 'selected' : ''}>Nadmorská výška (m)</option>
+          </select>
+        </div>
+
+        <div id="vecVerLabelControls" class="${p.vernierLabelMode && p.vernierLabelMode !== 'none' ? '' : 'hidden'}">
+          <div class="grid-2" style="margin-bottom:8px;">
+            <div class="control-group">
+              <label class="control-label" style="display:block; margin-bottom:4px;">Frekvencia kót</label>
+              <select id="vecVerLabelEvery">
+                <option value="1" ${Number(p.vernierLabelEvery) === 1 ? 'selected' : ''}>Každá hlavná ryska</option>
+                <option value="2" ${Number(p.vernierLabelEvery) === 2 ? 'selected' : ''}>Každá 2. hlavná</option>
+                <option value="3" ${Number(p.vernierLabelEvery) === 3 ? 'selected' : ''}>Každá 3. hlavná</option>
+                <option value="6" ${Number(p.vernierLabelEvery) === 6 ? 'selected' : ''}>Každá 6. (napr. 30 s)</option>
+                <option value="12" ${Number(p.vernierLabelEvery) === 12 ? 'selected' : ''}>Každá 12. (napr. 1 min)</option>
+              </select>
+            </div>
+            <div class="control-group">
+              <label class="control-label" style="display:block; margin-bottom:4px;">Orientácia textu</label>
+              <select id="vecVerLabelOrient">
+                <option value="upright" ${p.vernierLabelOrient === 'upright' ? 'selected' : ''}>Vodorovne (mriežka)</option>
+                <option value="along-tick" ${p.vernierLabelOrient === 'along-tick' ? 'selected' : ''}>Pozdĺž kolmej rysky</option>
+                <option value="tangent" ${p.vernierLabelOrient === 'tangent' ? 'selected' : ''}>Pozdĺž osi trasy</option>
+              </select>
+            </div>
+          </div>
+          <div class="control-group">
+            <div class="control-row"><label class="control-label">Veľkosť písma kóty</label><span class="control-val" id="vecVerLabelSizeVal">${p.vernierLabelSize} px</span></div>
+            <input type="range" id="vecVerLabelSize" min="4.5" max="14" step="0.5" value="${p.vernierLabelSize}" />
+          </div>
+          <div class="control-group">
+            <div class="control-row"><label class="control-label">Odstup kóty od rysky</label><span class="control-val" id="vecVerLabelOffVal">${p.vernierLabelOffset} px</span></div>
+            <input type="range" id="vecVerLabelOff" min="1.5" max="22" step="0.5" value="${p.vernierLabelOffset}" />
+          </div>
+          <div class="control-group">
+            <div class="control-row"><label class="control-label">Min. rozstup proti prekryvu</label><span class="control-val" id="vecVerLabelGapVal">${p.vernierLabelMinGap} px</span></div>
+            <input type="range" id="vecVerLabelGap" min="0" max="80" step="2" value="${p.vernierLabelMinGap}" />
+          </div>
+          <label class="check-row"><input type="checkbox" id="vecVerLabelUnits" ${p.vernierLabelUnits !== false ? 'checked' : ''} />Zobraziť jednotky (km, km/h, m)</label>
+        </div>
+      </div>
+    </div>
+  `;
+  el.layerInspector.appendChild(secV);
+
+  secV.querySelector('#vecVernierOn').addEventListener('change', (e) => {
+    p.vernierEnabled = e.target.checked;
+    secV.querySelector('#vecVernierControls').classList.toggle('hidden', !p.vernierEnabled);
+    redraw();
+  });
+  secV.querySelector('#vecVerIntInp').addEventListener('input', (e) => { p.vernierInterval = +e.target.value; secV.querySelector('#vecVerIntVal').textContent = `${p.vernierInterval.toFixed(1)} s`; redraw(); });
+  secV.querySelector('#vecVerLenInp').addEventListener('input', (e) => { p.vernierLength = +e.target.value; secV.querySelector('#vecVerLenVal').textContent = `${p.vernierLength} px`; redraw(); });
+  secV.querySelector('#vecVerWInp').addEventListener('input', (e) => { p.vernierWidth = +e.target.value; secV.querySelector('#vecVerWVal').textContent = `${p.vernierWidth} px`; redraw(); });
+  secV.querySelector('#vecVerSide').addEventListener('change', (e) => { p.vernierSide = e.target.value; redraw(); });
+  secV.querySelector('#vecVerMajor').addEventListener('change', (e) => { p.vernierMajorEvery = Number(e.target.value); redraw(); });
+  secV.querySelector('#vecVerOpInp').addEventListener('input', (e) => { p.vernierOpacity = +e.target.value; secV.querySelector('#vecVerOpVal').textContent = `${p.vernierOpacity}%`; redraw(); });
+
+  secV.querySelector('#vecVerLabelMode').addEventListener('change', (e) => {
+    p.vernierLabelMode = e.target.value;
+    secV.querySelector('#vecVerLabelControls').classList.toggle('hidden', p.vernierLabelMode === 'none');
+    redraw();
+  });
+  secV.querySelector('#vecVerLabelEvery').addEventListener('change', (e) => { p.vernierLabelEvery = Number(e.target.value); redraw(); });
+  secV.querySelector('#vecVerLabelOrient').addEventListener('change', (e) => { p.vernierLabelOrient = e.target.value; redraw(); });
+  secV.querySelector('#vecVerLabelSize').addEventListener('input', (e) => { p.vernierLabelSize = +e.target.value; secV.querySelector('#vecVerLabelSizeVal').textContent = `${p.vernierLabelSize} px`; redraw(); });
+  secV.querySelector('#vecVerLabelOff').addEventListener('input', (e) => { p.vernierLabelOffset = +e.target.value; secV.querySelector('#vecVerLabelOffVal').textContent = `${p.vernierLabelOffset} px`; redraw(); });
+  secV.querySelector('#vecVerLabelGap').addEventListener('input', (e) => { p.vernierLabelMinGap = +e.target.value; secV.querySelector('#vecVerLabelGapVal').textContent = `${p.vernierLabelMinGap} px`; redraw(); });
+  secV.querySelector('#vecVerLabelUnits').addEventListener('change', (e) => { p.vernierLabelUnits = e.target.checked; redraw(); });
 }
 
 function renderFooterInspector(layer) {
