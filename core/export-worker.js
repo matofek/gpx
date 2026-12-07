@@ -3,7 +3,7 @@
  * ========================================================================== */
 
 import { PluginRegistry } from './registry.js';
-import { createSlitSimulation, stepSlitSimulation } from './slit-engine.js?v=2.9';
+import { createSlitSimulation, stepSlitSimulation } from './slit-engine.js?v=2.9.1';
 import { getScannerMaxCursor } from './slit-geometry.js';
 
 import { register as regImpasto } from '../modules/brushes/impasto.js';
@@ -11,9 +11,9 @@ import { register as regStretch } from '../modules/brushes/stretch.js';
 import { register as regToner } from '../modules/brushes/toner.js';
 import { register as regMagnet } from '../modules/brushes/magnet.js';
 import { register as regWetInk } from '../modules/brushes/wet-ink.js';
-import { register as regIves } from '../modules/brushes/ives-fragment.js?v=2.9';
-import { register as regRadialToner } from '../modules/brushes/radial-toner.js?v=2.9';
-import { register as regAngled } from '../modules/scanners/angled-linear.js?v=2.9';
+import { register as regIves } from '../modules/brushes/ives-fragment.js?v=2.9.1';
+import { register as regRadialToner } from '../modules/brushes/radial-toner.js?v=2.9.1';
+import { register as regAngled } from '../modules/scanners/angled-linear.js?v=2.9.1';
 import { register as regNormal } from '../modules/scanners/normal-arc.js';
 
 const workerRegistry = new PluginRegistry();
@@ -21,6 +21,8 @@ regImpasto(workerRegistry); regStretch(workerRegistry); regToner(workerRegistry)
 regMagnet(workerRegistry); regWetInk(workerRegistry);
 regIves(workerRegistry); regRadialToner(workerRegistry);
 regAngled(workerRegistry); regNormal(workerRegistry);
+
+self.postMessage({ type: 'ready' });
 
 self.onmessage = (e) => {
   const msg = e.data;
@@ -49,12 +51,18 @@ self.onmessage = (e) => {
       if (pct >= lastReport + 2) { lastReport = pct; self.postMessage({ type: 'progress', jobId, pct }); }
     }
 
-    const transfer = [sim.paintR.buffer, sim.paintG.buffer, sim.paintB.buffer, sim.paintA.buffer];
+    const hasPaint = sim.paintA.length > 0;
+    const transfer = [];
+    if (hasPaint) {
+      transfer.push(sim.paintR.buffer, sim.paintG.buffer, sim.paintB.buffer, sim.paintA.buffer);
+    }
     if (sim.bgPixels) transfer.push(sim.bgPixels.buffer);
     self.postMessage({
       type: 'done', jobId, W, H,
-      paintR: sim.paintR.buffer, paintG: sim.paintG.buffer,
-      paintB: sim.paintB.buffer, paintA: sim.paintA.buffer,
+      paintR: hasPaint ? sim.paintR.buffer : null,
+      paintG: hasPaint ? sim.paintG.buffer : null,
+      paintB: hasPaint ? sim.paintB.buffer : null,
+      paintA: hasPaint ? sim.paintA.buffer : null,
       bgPixels: sim.bgPixels ? sim.bgPixels.buffer : null
     }, transfer);
   } catch (err) {

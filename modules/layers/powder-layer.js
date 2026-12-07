@@ -15,7 +15,7 @@
 import {
   clamp, lerp, smoothstep, smoothArr, catmullRom, hexToRgb,
   valNoise2D, wrapAngleDiff
-} from '../../core/utils.js?v=2.9';
+} from '../../core/utils.js?v=2.9.1';
 import { loadDemGridForGeo } from '../../core/dem-loader.js';
 
 const INF = 1e20;

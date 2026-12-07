@@ -11,7 +11,7 @@
 import {
   DEFAULT_PALETTES, clamp, lerp, smoothstep, hexToRgb,
   sampleColorStops, getPointMetricNorm, valNoise2D, posterGrain
-} from '../../core/utils.js';
+} from '../../core/utils.js?v=2.9.1';
 
 const INF = 1e20;
 
@@ -414,6 +414,7 @@ export function renderBleedLayerToCanvas(layer, points, W, H, scaleF, isExport =
   outCtx.imageSmoothingEnabled = true;
   outCtx.imageSmoothingQuality = 'high';
   outCtx.drawImage(gridCvs, 0, 0, W, H);
+  gridCvs.width = 0; gridCvs.height = 0;
   return outCanvas;
 }
 

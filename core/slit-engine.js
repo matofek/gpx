@@ -2,7 +2,7 @@
  * ŠTRBINA // GPX v2 — Fyzikálne jadro štrbiny (Zamknutá fyzika v1 + pluginy)
  * ========================================================================== */
 
-import { clamp, lerp } from './utils.js?v=2.9';
+import { clamp, lerp } from './utils.js?v=2.9.1';
 import { resolveBladeGeometry, getScannerMaxCursor, getScannerBladeSamples } from './slit-geometry.js';
 
 export function computeModulatedRetention(cfg, normMetric, hasHr = true) {
@@ -93,13 +93,15 @@ export function updateBladeEdgeMask(sim) {
 export function createSlitSimulation(opts) {
   const { W, H, scaleF, points, hasHr = true, routePixels, bgPixels = null, cfg, scanner, brush } = opts;
   const size = W * H;
+  const needPaint = cfg?.drawRoute !== false;
+  const paintSize = needPaint ? size : 0;
   const sim = {
     W, H, scaleF, points: points || [], hasHr, cfg, scanner, brush,
-    paintR: new Float32Array(size), paintG: new Float32Array(size),
-    paintB: new Float32Array(size), paintA: new Float32Array(size),
+    paintR: new Float32Array(paintSize), paintG: new Float32Array(paintSize),
+    paintB: new Float32Array(paintSize), paintA: new Float32Array(paintSize),
     routePixels, bgPixels,
     bgSourcePixels: (bgPixels && brush?.needsBgSource) ? new Uint8ClampedArray(bgPixels) : null,
-    wetMap: brush?.needsWetMap ? new Float32Array(size) : null,
+    wetMap: (needPaint && brush?.needsWetMap) ? new Float32Array(size) : null,
     rowDensity: new Float32Array(H), rowSpeed: new Float32Array(H),
     cursor: 0, prevBlade: null, isReversed: false, dirText: '↓ NADOL',
     lastRetPct: cfg.retention ?? 84, isFinished: false
@@ -224,7 +226,7 @@ export function sweepBladeOnSim(sim, prevB, currB, normMetric, startCursor, endC
       const ix = px | 0, iy = py | 0;
       const pIdx = iy * W + ix, rIdx = pIdx * 4;
       const srcA = (drawRoute && routePixels) ? (routePixels[rIdx + 3] / 255) : 0;
-      const hasWetPx = wet && (
+      const hasWetPx = drawRoute && wet && paintA.length > 0 && (
         paintA[pIdx] > 0.02 || paintA[pIdx + 1] > 0.02 ||
         paintA[pIdx + W] > 0.02 || paintA[pIdx + W + 1] > 0.02
       );

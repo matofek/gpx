@@ -8,7 +8,7 @@
 import {
   DEFAULT_PALETTES, clamp, lerp, smoothstep, catmullRom,
   hexToRgb, sampleColorStops, getPointMetricNorm, posterCrispGrain
-} from '../../core/utils.js?v=2.9';
+} from '../../core/utils.js?v=2.9.1';
 import { getScannerMaxCursor } from '../../core/slit-geometry.js';
 
 function getActivePaletteStops(cfg) {
@@ -32,6 +32,8 @@ export const radialTonerBrush = {
   order: 55,
   depositScale: 1.0,
   ignoreMinDisp: true,
+  supportsUnderlaySmear: false,
+  needsRoutePixels: false,
   params: [
     { key: 'ribbonWidth', label: 'Základná hrúbka krivky', type: 'range', min: 8, max: 280, step: 2, default: 72, unit: ' px' },
     {

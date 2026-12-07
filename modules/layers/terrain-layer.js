@@ -3,7 +3,7 @@
  * Hornove normály + poloha slnka + Marching Squares vrstevnice + Dithering
  * ========================================================================== */
 
-import { clamp, lerp, hexToRgb } from '../../core/utils.js';
+import { clamp, lerp, hexToRgb } from '../../core/utils.js?v=2.9.1';
 import { loadDemGridForGeo } from '../../core/dem-loader.js';
 import { resolveSolarForTrack } from '../../core/solar.js';
 
@@ -198,6 +198,7 @@ export async function renderTerrainLayerToCanvas(layer, track, geo, W, H, scaleF
     tctx.putImageData(imgData, 0, 0);
     ctx.imageSmoothingEnabled = params.ditherMode === 'none';
     ctx.drawImage(tmp, 0, 0, W, H);
+    tmp.width = 0; tmp.height = 0;
   }
 
   if (mode === 'contours' || mode === 'hillshade-contours') {
