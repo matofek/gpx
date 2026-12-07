@@ -2,7 +2,7 @@
  * ŠTRBINA // GPX v2 — Fyzikálne jadro štrbiny (Zamknutá fyzika v1 + pluginy)
  * ========================================================================== */
 
-import { clamp, lerp } from './utils.js?v=2.10';
+import { clamp, lerp } from './utils.js?v=2.10.1';
 import { resolveBladeGeometry, getScannerMaxCursor, getScannerBladeSamples } from './slit-geometry.js';
 
 export function computeModulatedRetention(cfg, normMetric, hasHr = true) {
@@ -187,6 +187,7 @@ export function sweepBladeOnSim(sim, prevB, currB, normMetric, startCursor, endC
   const bgBladeR = sim.bgBladeR, bgBladeG = sim.bgBladeG, bgBladeB = sim.bgBladeB, bgBladeA = sim.bgBladeA;
   const bladeEdgeMask = sim.bladeEdgeMask;
   const dStep = Math.max(1, Math.round(scaleF));
+  const stepNorm = clamp((maxDisp / Math.max(1, subSteps)) * invScaleF, 0.02, 1.5);
   const invSamplesM1 = samples > 1 ? 1 / (samples - 1) : 0;
 
   const hasPreStep = typeof brush?.preSubStep === 'function';
@@ -210,7 +211,7 @@ export function sweepBladeOnSim(sim, prevB, currB, normMetric, startCursor, endC
     const ax0 = stepPrevX0, ay0 = stepPrevY0, ax1 = stepPrevX1, ay1 = stepPrevY1;
     stepPrevX0 = bx0; stepPrevY0 = by0; stepPrevX1 = bx1; stepPrevY1 = by1;
 
-    if (hasPreStep) brush.preSubStep(sim, { tex, dStep, hasBgSmear, drawRoute });
+    if (hasPreStep) brush.preSubStep(sim, { tex, dStep, hasBgSmear, drawRoute, stepNorm });
 
     const dpx = (bx1 - bx0) * invSamplesM1, dpy = (by1 - by0) * invSamplesM1;
     const dox = (ax1 - ax0) * invSamplesM1, doy = (ay1 - ay0) * invSamplesM1;

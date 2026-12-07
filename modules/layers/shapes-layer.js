@@ -19,7 +19,7 @@
 import {
   DEFAULT_PALETTES, clamp, lerp, smoothstep, catmullRom,
   hexToRgb, sampleColorStops, getPointMetricNorm, posterCrispGrain
-} from '../../core/utils.js?v=2.10';
+} from '../../core/utils.js?v=2.10.1';
 
 export function getDefaultShapesParams() {
   return {

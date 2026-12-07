@@ -3,9 +3,9 @@
  * ========================================================================== */
 
 import { bus, EVENTS } from './events.js';
-import { createId, deepClone, DEFAULT_PALETTES, rgbToHex } from './utils.js?v=2.10';
-import { getDefaultGazeParams } from '../modules/layers/gaze-layer.js?v=2.10';
-import { getDefaultShapesParams } from '../modules/layers/shapes-layer.js?v=2.10';
+import { createId, deepClone, DEFAULT_PALETTES, rgbToHex } from './utils.js?v=2.10.1';
+import { getDefaultGazeParams } from '../modules/layers/gaze-layer.js?v=2.10.1';
+import { getDefaultShapesParams } from '../modules/layers/shapes-layer.js?v=2.10.1';
 
 export const BLEND_MODES = [
   { value: 'source-over', label: 'Normálny (source-over)' },
