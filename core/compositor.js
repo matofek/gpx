@@ -8,17 +8,17 @@
 import {
   ASPECTS, DEFAULT_PALETTES, clamp, hexToRgb, isDarkColor,
   sampleColorStops, getPointMetricNorm, fastNoise, slugify
-} from './utils.js?v=2.9.1';
+} from './utils.js?v=2.9.2';
 import { registry } from './registry.js';
-import { createSlitSimulation, stepSlitSimulation } from './slit-engine.js?v=2.9.1';
+import { createSlitSimulation, stepSlitSimulation } from './slit-engine.js?v=2.9.2';
 import { getScannerMaxCursor } from './slit-geometry.js';
-import { renderTerrainLayerToCanvas } from '../modules/layers/terrain-layer.js?v=2.9.1';
-import { renderBleedLayerToCanvas } from '../modules/layers/bleed-layer.js?v=2.9.1';
-import { renderPowderLayerToCanvas, renderPowderLayerAsync } from '../modules/layers/powder-layer.js?v=2.9.1';
+import { renderTerrainLayerToCanvas } from '../modules/layers/terrain-layer.js?v=2.9.2';
+import { renderBleedLayerToCanvas } from '../modules/layers/bleed-layer.js?v=2.9.2';
+import { renderPowderLayerToCanvas, renderPowderLayerAsync } from '../modules/layers/powder-layer.js?v=2.9.2';
 import {
   renderGazeLayerToCanvas, renderGazeLayerAsync,
   drawGazeTargetReticle, resolveGazeTarget
-} from '../modules/layers/gaze-layer.js?v=2.9.1';
+} from '../modules/layers/gaze-layer.js?v=2.9.2';
 
 const imageCache = new Map();
 
@@ -66,6 +66,12 @@ export function drawPaperLayer(ctx, W, H, layer) {
     data[j + 3] = 255;
   }
   ctx.putImageData(imgData, 0, 0);
+}
+
+/** Vykreslí čistú farbu papiera bez zrna (pre presné blend modes pod rozmazávacou štrbinou bez falošných špachtľových rýh) */
+export function drawPaperFlatColor(ctx, W, H, layer) {
+  ctx.fillStyle = layer?.params?.color || '#f3efe6';
+  ctx.fillRect(0, 0, W, H);
 }
 
 /** Okamžite uvoľní GPU/CPU pamäť dočasného plátna (kritické pre ISO B1 export) */
@@ -266,7 +272,7 @@ export function getExportDimensions(aspectKey, exportPreset) {
 function runSlitInWorkerOrFallback(job, onProgress, isCancelled) {
   return new Promise((resolve, reject) => {
     let worker = null;
-    try { worker = new Worker(new URL('./export-worker.js?v=2.9.1', import.meta.url), { type: 'module' }); }
+    try { worker = new Worker(new URL('./export-worker.js?v=2.9.2', import.meta.url), { type: 'module' }); }
     catch (_err) { worker = null; }
 
     if (worker) {
@@ -683,10 +689,11 @@ export class Compositor {
   }
 
   /**
-   * Zachytí všetky viditeľné NE-PAPIEROVÉ vrstvy pod danou vrstvou Štrbina (PNG, GPS Reliéf, nižšie Štrbiny).
-   * Ak pod štrbinou leží iba čistý papier, vráti `null` (rovnaký výkon a správanie ako v1).
+   * Zachytí reálny zložený podklad pod danou vrstvou Štrbina VRÁTANE papiera,
+   * aby režimy prelínania (screen, lighten, multiply, overlay...) presne zachovali farbu pozadia.
+   * Ak pod štrbinou leží iba samotný papier bez ďalších vrstiev, vráti `null` (rýchla cesta).
    */
-  _captureNonPaperUnderlayForSlit(slitLayerId) {
+  _captureUnderlayForSlit(slitLayerId, includePaperGrain = true) {
     const layers = this.layerStack.getAll();
     const idx = layers.findIndex(l => l.id === slitLayerId);
     if (idx <= 0) return null;
@@ -700,20 +707,47 @@ export class Compositor {
       if (l.type === 'bleed' && this.bleedCache.has(l.id)) { hasNonPaper = true; break; }
       if (l.type === 'powder' && this.powderCache.has(l.id)) { hasNonPaper = true; break; }
       if (l.type === 'slit' && this.slitStore.get(l.id)?.hasRendered) { hasNonPaper = true; break; }
+      if (l.type === 'vector') { hasNonPaper = true; break; }
     }
     if (!hasNonPaper) return null;
+
+    // Ak už nižšia Štrbina pri 100 % krytí zapečie celý podklad pod sebou, začneme priamo od nej
+    let subSmearIdx = -1;
+    let subSmearOp = 0;
+    for (let i = idx - 1; i >= 0; i--) {
+      const l = layers[i];
+      if (!l.visible || l.type !== 'slit') continue;
+      const e = this.slitStore.get(l.id);
+      if (l.params.affectUnderlay !== false && e && e.hasRendered && e.hasUnderlayCapture && e.bgCanvas) {
+        subSmearIdx = i;
+        subSmearOp = clamp((l.opacity ?? 100) / 100, 0, 1);
+        break;
+      }
+    }
+    const startIdx = (subSmearIdx >= 0 && subSmearOp >= 0.995) ? subSmearIdx : 0;
 
     const cvs = document.createElement('canvas');
     cvs.width = this.W; cvs.height = this.H;
     const ctx = cvs.getContext('2d', { willReadFrequently: true });
+    const showFooter = this.hasFooterMargin();
+    const darkBg = this.isDarkPaper();
 
-    for (let i = 0; i < idx; i++) {
+    for (let i = startIdx; i < idx; i++) {
       const l = layers[i];
-      if (!l.visible || l.type === 'paper') continue;
+      if (!l.visible) continue;
       const op = clamp((l.opacity ?? 100) / 100, 0, 1);
       const blend = l.blendMode || 'source-over';
 
-      if (l.type === 'image') {
+      if (l.type === 'paper') {
+        if (includePaperGrain) {
+          const pCvs = this.paperCache.get(l.id)?.canvas;
+          if (pCvs) {
+            ctx.save(); ctx.globalAlpha = op; ctx.globalCompositeOperation = blend; ctx.drawImage(pCvs, 0, 0); ctx.restore();
+          }
+        } else {
+          ctx.save(); ctx.globalAlpha = op; ctx.globalCompositeOperation = blend; drawPaperFlatColor(ctx, this.W, this.H, l); ctx.restore();
+        }
+      } else if (l.type === 'image') {
         const c = this.imageLayerCache.get(l.id)?.canvas;
         if (c) { ctx.save(); ctx.globalAlpha = op; ctx.globalCompositeOperation = blend; ctx.drawImage(c, 0, 0); ctx.restore(); }
       } else if (l.type === 'terrain') {
@@ -728,7 +762,7 @@ export class Compositor {
       } else if (l.type === 'slit') {
         const e = this.slitStore.get(l.id);
         if (e && e.hasRendered) {
-          if (l.params.affectUnderlay !== false && e.bgCanvas) {
+          if (l.params.affectUnderlay !== false && e.hasUnderlayCapture && e.bgCanvas) {
             ctx.save(); ctx.globalAlpha = op; ctx.globalCompositeOperation = 'source-over'; ctx.drawImage(e.bgCanvas, 0, 0); ctx.restore();
           }
           if ((e.isGaze || l.params.drawRoute !== false) && e.paintCanvas) {
@@ -737,8 +771,8 @@ export class Compositor {
         }
       } else if (l.type === 'vector') {
         const track = this.gpxStore.getById(l.params?.trackId);
-        const { points } = this.gpxStore.project(track?.id, this.W, this.H, this.hasFooterMargin());
-        drawVectorLayer(ctx, this.W, this.H, points, l, this.isDarkPaper());
+        const { points } = this.gpxStore.project(track?.id, this.W, this.H, showFooter);
+        drawVectorLayer(ctx, this.W, this.H, points, l, darkBg);
       }
     }
 
@@ -882,8 +916,9 @@ export class Compositor {
 
     const brush = registry.getBrush(layer.params.brushId) || registry.getBrush('impasto');
     const brushSmearsBg = brush?.supportsUnderlaySmear !== false;
+    const includePaperGrain = !!brush?.needsBgSource;
     const bgPixels = (layer.params.affectUnderlay !== false && brushSmearsBg)
-      ? this._captureNonPaperUnderlayForSlit(layerId)
+      ? this._captureUnderlayForSlit(layerId, includePaperGrain)
       : null;
     const scanner = registry.getScanner(layer.params.scannerId) || registry.getScanner('angled-linear');
 
@@ -934,21 +969,21 @@ export class Compositor {
 
     targetCtx.clearRect(0, 0, W, H);
 
-    // Nájdeme najvyššiu viditeľnú Štrbinu, ktorá fyzikálne rozmazala podklad pod sebou
-    let smearTopIdx = -1;
-    let smearTopOp = 0;
+    // Ak najvyššia rozmazávajúca Štrbina má 100 % krytie, jej bgCanvas už obsahuje celý
+    // presne zmiešaný podklad (vrátane papiera a blend modes) — môžeme začať priamo od nej.
+    let startIdx = 0;
     for (let i = layers.length - 1; i >= 0; i--) {
       const l = layers[i];
       if (!l.visible || l.type !== 'slit') continue;
       const e = this.slitStore.get(l.id);
-      if (l.params.affectUnderlay !== false && e && e.hasRendered && e.hasUnderlayCapture && e.bgCanvas) {
-        smearTopIdx = i;
-        smearTopOp = clamp((l.opacity ?? 100) / 100, 0, 1);
+      const lop = clamp((l.opacity ?? 100) / 100, 0, 1);
+      if (lop >= 0.995 && l.params.affectUnderlay !== false && e && e.hasRendered && e.hasUnderlayCapture && e.bgCanvas) {
+        startIdx = i;
         break;
       }
     }
 
-    for (let i = 0; i < layers.length; i++) {
+    for (let i = startIdx; i < layers.length; i++) {
       const layer = layers[i];
       if (!layer.visible) continue;
 
@@ -964,18 +999,11 @@ export class Compositor {
           targetCtx.drawImage(pCvs, 0, 0);
           targetCtx.restore();
         }
-        continue;
-      }
-
-      // Ak vrstva leží pod aktívnou rozmazávajúcou Štrbinou pri 100 % krytí, nahrádza ju bgCanvas štrbiny (bez „duchov“)
-      const underSmearedFactor = (smearTopIdx > i) ? (1 - smearTopOp) : 1;
-      if (underSmearedFactor <= 0.002) continue;
-
-      if (layer.type === 'image') {
+      } else if (layer.type === 'image') {
         const c = this.imageLayerCache.get(layer.id)?.canvas;
         if (c) {
           targetCtx.save();
-          targetCtx.globalAlpha = op * underSmearedFactor;
+          targetCtx.globalAlpha = op;
           targetCtx.globalCompositeOperation = blend;
           targetCtx.drawImage(c, 0, 0);
           targetCtx.restore();
@@ -984,7 +1012,7 @@ export class Compositor {
         const c = this.terrainCacheByLayer.get(layer.id)?.canvas;
         if (c) {
           targetCtx.save();
-          targetCtx.globalAlpha = op * underSmearedFactor;
+          targetCtx.globalAlpha = op;
           targetCtx.globalCompositeOperation = blend;
           targetCtx.drawImage(c, 0, 0, W, H);
           targetCtx.restore();
@@ -993,7 +1021,7 @@ export class Compositor {
         const c = this.bleedCache.get(layer.id)?.canvas;
         if (c) {
           targetCtx.save();
-          targetCtx.globalAlpha = op * underSmearedFactor;
+          targetCtx.globalAlpha = op;
           targetCtx.globalCompositeOperation = blend;
           targetCtx.drawImage(c, 0, 0, W, H);
           targetCtx.restore();
@@ -1002,18 +1030,16 @@ export class Compositor {
         const c = this.powderCache.get(layer.id)?.canvas;
         if (c) {
           targetCtx.save();
-          targetCtx.globalAlpha = op * underSmearedFactor;
+          targetCtx.globalAlpha = op;
           targetCtx.globalCompositeOperation = blend;
           targetCtx.drawImage(c, 0, 0, W, H);
           targetCtx.restore();
         }
-
       } else if (layer.type === 'slit') {
         const entry = this.slitStore.get(layer.id);
         if (!entry) continue;
 
         if (!entry.hasRendered) {
-          // Kým má štrbina kurzor na 0 %, ukážeme zdrojovú trasu vybranej štrbiny pre orientáciu
           if (includeReticle && primarySlit && layer.id === primarySlit.id &&
               entry.routeCanvas && layer.params.drawRoute !== false) {
             targetCtx.save();
@@ -1026,7 +1052,7 @@ export class Compositor {
 
         if (layer.params.affectUnderlay !== false && entry.hasUnderlayCapture && entry.bgCanvas) {
           targetCtx.save();
-          targetCtx.globalAlpha = op * underSmearedFactor;
+          targetCtx.globalAlpha = op;
           targetCtx.globalCompositeOperation = 'source-over';
           targetCtx.drawImage(entry.bgCanvas, 0, 0);
           targetCtx.restore();
@@ -1034,7 +1060,7 @@ export class Compositor {
 
         if ((entry.isGaze || layer.params.drawRoute !== false) && entry.paintCanvas) {
           targetCtx.save();
-          targetCtx.globalAlpha = op * underSmearedFactor;
+          targetCtx.globalAlpha = op;
           targetCtx.globalCompositeOperation = blend;
           targetCtx.drawImage(entry.paintCanvas, 0, 0);
           targetCtx.restore();
@@ -1091,33 +1117,22 @@ export class Compositor {
     simCanvas.width = simW; simCanvas.height = simH;
     const simCtx = simCanvas.getContext('2d', { willReadFrequently: true });
 
-    // Záloha iba papierových vrstiev (pre presnú rekompozíciu pod rozmazávacou štrbinou)
-    let paperCanvas = null;
-
-    // Separátne plátno pre ne-papierové podkladové vrstvy (vytvára sa len ak existuje rozmazávajúca štrbina)
     const layers = this.layerStack.getAll();
     const visibleLayers = layers.filter(l => l.visible);
-
-    const willNeedNonPaper = visibleLayers.some(l => {
-      if (l.type !== 'slit' || l.params?.slitMode === 'gaze' || l.params?.affectUnderlay === false) return false;
-      const b = registry.getBrush(l.params.brushId) || registry.getBrush('impasto');
-      return b?.supportsUnderlaySmear !== false;
-    });
-
-    let nonPaperCanvas = null;
-    let nonPaperCtx = null;
-    if (willNeedNonPaper) {
-      nonPaperCanvas = document.createElement('canvas');
-      nonPaperCanvas.width = simW; nonPaperCanvas.height = simH;
-      nonPaperCtx = nonPaperCanvas.getContext('2d', { willReadFrequently: true });
-    }
-    let hasNonPaperUnderlay = false;
-
     const slitLayers = visibleLayers.filter(l => l.type === 'slit');
     let slitDone = 0;
+    let hasNonPaperUnderlay = false;
 
-    // Pri 200/300 DPI odložíme na finálny upscale IBA tie vector/footer vrstvy, ktoré ležia
-    // striktne NAD všetkými rastrovými/štrbinovými vrstvami (100 % zachovanie poradia vrstiev!)
+    // Ak niektorá viditeľná Štrbina rozmazáva podklad štetcom citlivým na mikrozrno (impasto/stretch/toner),
+    // vykreslíme spodný papier bez zrna, aby na čistom papieri nevznikali falošné špachtľové pruhy,
+    // pričom všetky blend modes (screen, lighten, multiply, overlay...) dostanú presnú farbu papiera.
+    const hasGrainSensitiveSmear = visibleLayers.some(l => {
+      if (l.type !== 'slit' || l.params?.slitMode === 'gaze' || l.params?.affectUnderlay === false) return false;
+      const b = registry.getBrush(l.params.brushId) || registry.getBrush('impasto');
+      return b?.supportsUnderlaySmear !== false && !b?.needsBgSource;
+    });
+
+    // Pri 200/300 DPI odložíme na finálny upscale iba vector/footer vrstvy nad všetkými rastrovými vrstvami
     const deferSharpTop = (dim.outW !== simW || dim.outH !== simH);
     let lastNonVectorIdx = -1;
     for (let i = 0; i < layers.length; i++) {
@@ -1142,30 +1157,24 @@ export class Compositor {
         const blend = layer.blendMode || 'source-over';
 
         if (layer.type === 'paper') {
-          const tmp = document.createElement('canvas');
-          tmp.width = simW; tmp.height = simH;
-          drawPaperLayer(tmp.getContext('2d'), simW, simH, layer);
-          simCtx.save(); simCtx.globalAlpha = op; simCtx.globalCompositeOperation = blend; simCtx.drawImage(tmp, 0, 0); simCtx.restore();
-
-          if (willNeedNonPaper) {
-            if (!paperCanvas) {
-              paperCanvas = document.createElement('canvas');
-              paperCanvas.width = simW; paperCanvas.height = simH;
-            }
-            const pctx = paperCanvas.getContext('2d');
-            pctx.save(); pctx.globalAlpha = op; pctx.globalCompositeOperation = blend; pctx.drawImage(tmp, 0, 0); pctx.restore();
+          if (hasGrainSensitiveSmear) {
+            simCtx.save(); simCtx.globalAlpha = op; simCtx.globalCompositeOperation = blend;
+            drawPaperFlatColor(simCtx, simW, simH, layer);
+            simCtx.restore();
+          } else {
+            const tmp = document.createElement('canvas');
+            tmp.width = simW; tmp.height = simH;
+            drawPaperLayer(tmp.getContext('2d'), simW, simH, layer);
+            simCtx.save(); simCtx.globalAlpha = op; simCtx.globalCompositeOperation = blend; simCtx.drawImage(tmp, 0, 0); simCtx.restore();
+            releaseCanvas(tmp);
           }
-          releaseCanvas(tmp);
         } else if (layer.type === 'image') {
           if (!layer.params?.dataUrl) continue;
           const img = await loadImageElement(layer.params.dataUrl).catch(() => null);
           if (!img) continue;
-          const fit = layer.params.fit || 'cover';
-          // Priame vykreslenie bez alokácie 99 MB dočasného plátna!
-          simCtx.save(); simCtx.globalAlpha = op; simCtx.globalCompositeOperation = blend; drawImageFitted(simCtx, img, simW, simH, fit); simCtx.restore();
-          if (nonPaperCtx) {
-            nonPaperCtx.save(); nonPaperCtx.globalAlpha = op; nonPaperCtx.globalCompositeOperation = blend; drawImageFitted(nonPaperCtx, img, simW, simH, fit); nonPaperCtx.restore();
-          }
+          simCtx.save(); simCtx.globalAlpha = op; simCtx.globalCompositeOperation = blend;
+          drawImageFitted(simCtx, img, simW, simH, layer.params.fit || 'cover');
+          simCtx.restore();
           hasNonPaperUnderlay = true;
         } else if (layer.type === 'terrain') {
           if (onProgress) onProgress(Math.max(4, Math.round((slitDone / Math.max(1, slitLayers.length)) * 90)), `GPS Reliéf: ${layer.name}...`);
@@ -1179,14 +1188,10 @@ export class Compositor {
             tCvs = res.canvas;
             shouldRelease = true;
           } catch (_err) {
-            // Bezpečný fallback na náhľadovú cache, ak AWS DEM dočasne zlyhá pri vyššom zoome
             tCvs = this.terrainCacheByLayer.get(layer.id)?.canvas || null;
           }
           if (tCvs) {
             simCtx.save(); simCtx.globalAlpha = op; simCtx.globalCompositeOperation = blend; simCtx.drawImage(tCvs, 0, 0, simW, simH); simCtx.restore();
-            if (nonPaperCtx) {
-              nonPaperCtx.save(); nonPaperCtx.globalAlpha = op; nonPaperCtx.globalCompositeOperation = blend; nonPaperCtx.drawImage(tCvs, 0, 0, simW, simH); nonPaperCtx.restore();
-            }
             if (shouldRelease) releaseCanvas(tCvs);
             hasNonPaperUnderlay = true;
           }
@@ -1196,9 +1201,6 @@ export class Compositor {
           const { points } = this.gpxStore.project(track?.id, simW, simH, showFooter);
           const bCvs = renderBleedLayerToCanvas(layer, points, simW, simH, scaleF, true);
           simCtx.save(); simCtx.globalAlpha = op; simCtx.globalCompositeOperation = blend; simCtx.drawImage(bCvs, 0, 0); simCtx.restore();
-          if (nonPaperCtx) {
-            nonPaperCtx.save(); nonPaperCtx.globalAlpha = op; nonPaperCtx.globalCompositeOperation = blend; nonPaperCtx.drawImage(bCvs, 0, 0); nonPaperCtx.restore();
-          }
           releaseCanvas(bCvs);
           hasNonPaperUnderlay = true;
         } else if (layer.type === 'powder') {
@@ -1212,9 +1214,6 @@ export class Compositor {
             isCancelled
           });
           simCtx.save(); simCtx.globalAlpha = op; simCtx.globalCompositeOperation = blend; simCtx.drawImage(pCvs, 0, 0); simCtx.restore();
-          if (nonPaperCtx) {
-            nonPaperCtx.save(); nonPaperCtx.globalAlpha = op; nonPaperCtx.globalCompositeOperation = blend; nonPaperCtx.drawImage(pCvs, 0, 0); nonPaperCtx.restore();
-          }
           releaseCanvas(pCvs);
           hasNonPaperUnderlay = true;
         } else if (layer.type === 'slit' && layer.params?.slitMode === 'gaze') {
@@ -1238,9 +1237,6 @@ export class Compositor {
           });
           slitDone += 1;
           simCtx.save(); simCtx.globalAlpha = op; simCtx.globalCompositeOperation = blend; simCtx.drawImage(gCvs, 0, 0); simCtx.restore();
-          if (nonPaperCtx) {
-            nonPaperCtx.save(); nonPaperCtx.globalAlpha = op; nonPaperCtx.globalCompositeOperation = blend; nonPaperCtx.drawImage(gCvs, 0, 0); nonPaperCtx.restore();
-          }
           releaseCanvas(gCvs);
           hasNonPaperUnderlay = true;
         } else if (layer.type === 'slit') {
@@ -1257,9 +1253,10 @@ export class Compositor {
             releaseCanvas(rCvs);
           }
 
-          const shouldSmearBg = !!(layer.params.affectUnderlay !== false && brushSmearsBg && hasNonPaperUnderlay && nonPaperCtx);
+          // Čítame skutočný zložený obraz z simCtx (vrátane papiera a všetkých blend modes!)
+          const shouldSmearBg = !!(layer.params.affectUnderlay !== false && brushSmearsBg && hasNonPaperUnderlay);
           const bgPixels = shouldSmearBg
-            ? new Uint8ClampedArray(nonPaperCtx.getImageData(0, 0, simW, simH).data)
+            ? new Uint8ClampedArray(simCtx.getImageData(0, 0, simW, simH).data)
             : null;
 
           const previewEntry = this.slitStore.get(layer.id);
@@ -1279,49 +1276,23 @@ export class Compositor {
           );
           slitDone += 1;
 
-          // 1. Aplikácia rozmazaného podkladu (len ak štetec podklad naozaj rozmazáva!)
+          // 1. Aplikácia modifikovaného podkladu (pri op < 100 % čisto zmieša s originálom na simCtx)
           if (shouldSmearBg && res.bgPixels) {
             const bgCvs = document.createElement('canvas');
             bgCvs.width = simW; bgCvs.height = simH;
             bgCvs.getContext('2d').putImageData(new ImageData(res.bgPixels, simW, simH), 0, 0);
-
-            if (op >= 0.99) {
-              nonPaperCtx.clearRect(0, 0, simW, simH);
-              nonPaperCtx.drawImage(bgCvs, 0, 0);
-            } else {
-              // Čistá zmes (1 - op) pôvodného nerozmazaného podkladu + op rozmazaného podkladu
-              const mixCvs = document.createElement('canvas');
-              mixCvs.width = simW; mixCvs.height = simH;
-              const mctx = mixCvs.getContext('2d');
-              mctx.globalAlpha = 1 - op;
-              mctx.drawImage(nonPaperCanvas, 0, 0);
-              mctx.globalAlpha = op;
-              mctx.drawImage(bgCvs, 0, 0);
-              nonPaperCtx.clearRect(0, 0, simW, simH);
-              nonPaperCtx.drawImage(mixCvs, 0, 0);
-              releaseCanvas(mixCvs);
-            }
-            releaseCanvas(bgCvs);
-
-            // Rekomponujeme simCtx čisto z paperCanvas + aktualizovaného nonPaperCanvas (žiadne duchy ani zmazané vrstvy!)
-            simCtx.clearRect(0, 0, simW, simH);
-            if (paperCanvas) {
-              simCtx.drawImage(paperCanvas, 0, 0);
-            }
             simCtx.save();
-            simCtx.globalAlpha = 1.0;
+            simCtx.globalAlpha = op;
             simCtx.globalCompositeOperation = 'source-over';
-            simCtx.drawImage(nonPaperCanvas, 0, 0);
+            simCtx.drawImage(bgCvs, 0, 0);
             simCtx.restore();
+            releaseCanvas(bgCvs);
           }
 
           // 2. Aplikácia GPX pigmentu tejto vrstvy Štrbina
           if (layer.params.drawRoute !== false && res.paintA && res.paintA.length > 0) {
             const { canvas: pCvs } = paintBuffersToCanvas(res.paintR, res.paintG, res.paintB, res.paintA, simW, simH);
             simCtx.save(); simCtx.globalAlpha = op; simCtx.globalCompositeOperation = blend; simCtx.drawImage(pCvs, 0, 0); simCtx.restore();
-            if (nonPaperCtx) {
-              nonPaperCtx.save(); nonPaperCtx.globalAlpha = op; nonPaperCtx.globalCompositeOperation = blend; nonPaperCtx.drawImage(pCvs, 0, 0); nonPaperCtx.restore();
-            }
             releaseCanvas(pCvs);
             hasNonPaperUnderlay = true;
           }
@@ -1329,19 +1300,12 @@ export class Compositor {
           const track = this.gpxStore.getById(layer.params?.trackId);
           const { points } = this.gpxStore.project(track?.id, simW, simH, showFooter);
           drawVectorLayer(simCtx, simW, simH, points, layer, darkBg);
-          if (nonPaperCtx) {
-            drawVectorLayer(nonPaperCtx, simW, simH, points, layer, darkBg);
-            hasNonPaperUnderlay = true;
-          }
+          hasNonPaperUnderlay = true;
         } else if (layer.type === 'footer') {
           const track = this.gpxStore.getById(layer.params?.trackId);
           drawFooterLayer(simCtx, simW, simH, track, this.gpxStore.transform, this.layerStack.getPrimarySlitLayer(), layer, darkBg);
         }
       }
-
-      // Uvoľníme pomocné bufry hneď pred tvorbou finálneho B1 plátna (ušetrí 200 MB GPU RAM!)
-      releaseCanvas(paperCanvas); paperCanvas = null;
-      releaseCanvas(nonPaperCanvas); nonPaperCanvas = null; nonPaperCtx = null;
 
       if (onProgress) onProgress(97, `Komponujem finálne PNG (${dim.outW}×${dim.outH})...`);
 
@@ -1353,7 +1317,6 @@ export class Compositor {
         fctx.imageSmoothingEnabled = true;
         fctx.imageSmoothingQuality = 'high';
         fctx.drawImage(simCanvas, 0, 0, dim.outW, dim.outH);
-        // Okamžite uvoľníme simCanvas pred vykreslením ostrých vektorov a kódovaním PNG!
         releaseCanvas(simCanvas);
 
         const primarySlit = this.layerStack.getPrimarySlitLayer();
@@ -1370,8 +1333,6 @@ export class Compositor {
       await triggerCanvasDownload(finalCanvas, `strbina-${fnameBase}-B1-${dim.dpi}dpi-${dim.outW}x${dim.outH}.png`, true);
       return dim;
     } catch (err) {
-      releaseCanvas(paperCanvas);
-      releaseCanvas(nonPaperCanvas);
       releaseCanvas(simCanvas);
       throw err;
     }

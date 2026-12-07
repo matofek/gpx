@@ -2,7 +2,7 @@
  * ŠTRBINA // GPX v2 — Fyzikálne jadro štrbiny (Zamknutá fyzika v1 + pluginy)
  * ========================================================================== */
 
-import { clamp, lerp } from './utils.js?v=2.9.1';
+import { clamp, lerp } from './utils.js?v=2.9.2';
 import { resolveBladeGeometry, getScannerMaxCursor, getScannerBladeSamples } from './slit-geometry.js';
 
 export function computeModulatedRetention(cfg, normMetric, hasHr = true) {
