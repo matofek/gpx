@@ -1,5 +1,5 @@
 /* ==========================================================================
- * ŠTRBINA // GPX v2.6 — Modul: Zorný kužeľ (Target Fixation / Forward Gaze)
+ * ŠTRBINA // GPX v2.13.2 — Modul: Zorný kužeľ (Target Fixation / Forward Gaze)
  *
  * V každom vzorkovanom bode GPX trasy P_i vykresľuje zorný kužeľ smerujúci:
  *  - k pevnému cieľovému bodu T (Harbor Gaze),
@@ -16,7 +16,7 @@
  * ========================================================================== */
 
 import {
-  DEFAULT_PALETTES, clamp, lerp, hexToRgb,
+  DEFAULT_PALETTES, clamp, lerp, hexToRgb, wrapAngleDiff,
   sampleColorStops, getPointMetricNorm, posterCrispGrain
 } from '../../core/utils.js?v=2.13';
 
@@ -25,6 +25,7 @@ export function getDefaultGazeParams() {
   return {
     directionMode: 'target',         // 'target' | 'track-forward' | 'hybrid'
     lookAhead: 6,                    // 0..30 (počet bodov výhľadu dopredu po trase)
+    targetPullCurve: 1.8,            // 0.5..4.0 (krivka príťahu smeru a sústredenia k cieľu T)
     targetAnchor: 'track-end',       // 'track-end' | 'lowest-point' | 'canvas-center'
     targetOffsetX: 0,                // -100..100 (% šírky plátna)
     targetOffsetY: 0,                // -100..100 (% výšky plátna)
@@ -87,16 +88,53 @@ export function canvasPointToTargetOffset(points, W, H, gazeParams, cx, cy) {
   };
 }
 
-/** Vypočíta uhol otvorenia kužeľa α (°) pre bod `pt` podľa zvoleného `angleDriver` */
-export function computeGazeAngleDeg(pt, gp) {
+/** Vráti true, ak aktuálna kombinácia režimu smeru alebo uhla používa cieľový bod T */
+export function isGazeTargetUsed(gp) {
+  const dirMode = gp?.directionMode || 'target';
+  const driver = gp?.angleDriver || 'braking-narrow';
+  return dirMode !== 'track-forward' || driver === 'proximity-brake' || driver === 'proximity-pure';
+}
+
+/** Vypočíta maximálnu euklidovskú vzdialenosť bodov trasy od cieľa T (v px plátna) */
+export function computeGazeMaxTargetDist(points, target) {
+  if (!points || points.length === 0 || !target) return 1;
+  let maxD = 1;
+  for (let i = 0; i < points.length; i++) {
+    const d = Math.hypot(target.x - points[i].cx, target.y - points[i].cy);
+    if (d > maxD) maxD = d;
+  }
+  return maxD;
+}
+
+/** Normalizovaná blízkosť bodu `pt` k cieľu T: p ∈ [0..1] (0 = najďalej, 1 = priamo v cieli T) */
+export function computeGazeProximityAtPoint(points, pt, target, cachedMaxDist = 0) {
+  if (!pt || !target) return 0;
+  const maxD = cachedMaxDist > 0 ? cachedMaxDist : computeGazeMaxTargetDist(points, target);
+  const d = Math.hypot(target.x - pt.cx, target.y - pt.cy);
+  return clamp(1 - d / Math.max(1, maxD), 0, 1);
+}
+
+/** Vypočíta uhol otvorenia kužeľa α (°) pre bod `pt` podľa zvoleného `angleDriver` a blízkosti `proximity` */
+export function computeGazeAngleDeg(pt, gp, proximity = 0) {
   const minA = clamp(gp.minAngle ?? 6, 1, 140);
   const maxA = Math.max(minA, clamp(gp.maxAngle ?? 72, 2, 150));
   const curve = clamp(gp.angleCurve ?? 1.2, 0.35, 3.0);
+  const pullCurve = clamp(gp.targetPullCurve ?? 1.8, 0.4, 4.5);
   const driver = gp.angleDriver || 'braking-narrow';
 
   // focus ∈ [0..1]: 1 = maximálne sústredenie (úzky kužeľ = minA), 0 = uvoľnené periférne videnie (maxA)
   let focus = 0;
-  if (driver === 'braking-narrow') {
+  if (driver === 'proximity-brake') {
+    // Blízkosť k cieľu T postupne sťahuje strop uhla, zatiaľ čo brzdenie & zákruty ho zužujú lokálne
+    const proxFocus = Math.pow(clamp(proximity, 0, 1), pullCurve);
+    const brake = clamp(pt?.nDecel ?? 0, 0, 1);
+    const corner = clamp(pt?.nCurv ?? 0, 0, 1);
+    const brakeFocus = clamp(Math.max(brake, corner * 0.5), 0, 1);
+    focus = clamp(1 - (1 - proxFocus) * (1 - brakeFocus), 0, 1);
+  } else if (driver === 'proximity-pure') {
+    // Čisté sústredenie výhradne podľa reálnej vzdialenosti k cieľu T
+    focus = Math.pow(clamp(proximity, 0, 1), pullCurve);
+  } else if (driver === 'braking-narrow') {
     // Brzdenie Δv + nájazd do ostrých zákrut sťahujú pohľad na apex zákruty
     const brake = clamp(pt?.nDecel ?? 0, 0, 1);
     const corner = clamp(pt?.nCurv ?? 0, 0, 1);
@@ -114,11 +152,19 @@ export function computeGazeAngleDeg(pt, gp) {
   return lerp(minA, maxA, tWide);
 }
 
-/** Vypočíta smerový vektor a dĺžku lúča pre bod `points[ptIdx]` podľa `directionMode` */
-function computeGazeRayGeometry(points, ptIdx, target, W, H, scaleF, gp) {
+/** Vypočíta smerový vektor, dĺžku lúča a blízkosť k cieľu T pre bod `points[ptIdx]` */
+function computeGazeRayGeometry(points, ptIdx, target, maxTargetDist, W, H, scaleF, gp) {
   const pt = points[ptIdx];
   const mode = gp.directionMode || 'target';
   const reachFrac = clamp((gp.rayReach ?? 100) / 100, 0.05, 2.2);
+  const pullCurve = clamp(gp.targetPullCurve ?? 1.8, 0.4, 4.5);
+
+  // Reálna euklidovská blízkosť k cieľu T: 0 (najďalej) -> 1 (v cieli T)
+  const dxT = target.x - pt.cx;
+  const dyT = target.y - pt.cy;
+  const distT = Math.hypot(dxT, dyT);
+  const proximity = clamp(1 - distT / Math.max(1, maxTargetDist), 0, 1);
+  const wT = Math.pow(proximity, pullCurve);
 
   // A) Smer priamo po trase (dotyčnica alebo výhľad dopredu po krivke o `lookAhead` bodov)
   let fwdUx = pt.rtx ?? Math.cos(pt.ang || 0);
@@ -148,33 +194,32 @@ function computeGazeRayGeometry(points, ptIdx, target, W, H, scaleF, gp) {
       ux: fwdUx,
       uy: fwdUy,
       L: fwdDist * reachFrac,
-      isTargetApex: false
+      isTargetApex: false,
+      proximity,
+      targetPullWeight: wT
     };
   }
 
   // B) Smer k cieľu T
-  const dxT = target.x - pt.cx;
-  const dyT = target.y - pt.cy;
-  const distT = Math.hypot(dxT, dyT);
   if (distT < 2.5 * scaleF) return null;
   const tgtUx = dxT / distT;
   const tgtUy = dyT / distT;
 
   if (mode === 'hybrid') {
-    // Plynulý prechod zo smeru jazdy na cieľ T podľa postupu po trase (0.15 -> 0.92)
-    const prog = points.length > 1 ? ptIdx / (points.length - 1) : 0.5;
-    const wT = clamp(0.15 + prog * 0.78, 0, 1);
-    const bx = lerp(fwdUx, tgtUx, wT);
-    const by = lerp(fwdUy, tgtUy, wT);
-    const bLen = Math.hypot(bx, by) || 1;
+    // Nelineárny príťah po najkratšom uhlovom oblúku (žiadne sekanie ani kolaps pri 180° vracačkách!)
+    const fwdAng = Math.atan2(fwdUy, fwdUx);
+    const tgtAng = Math.atan2(tgtUy, tgtUx);
+    const finalAng = fwdAng + wrapAngleDiff(tgtAng - fwdAng) * wT;
     const L = lerp(fwdDist, distT, wT) * reachFrac;
     return {
       ax: pt.cx,
       ay: pt.cy,
-      ux: bx / bLen,
-      uy: by / bLen,
+      ux: Math.cos(finalAng),
+      uy: Math.sin(finalAng),
       L,
-      isTargetApex: false
+      isTargetApex: false,
+      proximity,
+      targetPullWeight: wT
     };
   }
 
@@ -187,7 +232,9 @@ function computeGazeRayGeometry(points, ptIdx, target, W, H, scaleF, gp) {
       ux: -tgtUx,
       uy: -tgtUy,
       L,
-      isTargetApex: true
+      isTargetApex: true,
+      proximity,
+      targetPullWeight: wT
     };
   }
   return {
@@ -196,7 +243,9 @@ function computeGazeRayGeometry(points, ptIdx, target, W, H, scaleF, gp) {
     ux: tgtUx,
     uy: tgtUy,
     L,
-    isTargetApex: false
+    isTargetApex: false,
+    proximity,
+    targetPullWeight: wT
   };
 }
 
@@ -260,21 +309,43 @@ function buildFeatherProfile(edgeSoftnessPct, baseAlpha, blendMode) {
   return { layers, perLayerAlpha, outerExpand };
 }
 
+/** Predpočíta 17-úrovňovú tabuľku bočného rozmazania pre plynulé optické zaostrenie pri cieli T */
+function buildFeatherCache(edgeSoftnessPct, baseAlpha, blendMode, enableProximityFocus) {
+  const baseSoft = clamp(edgeSoftnessPct ?? 75, 0, 100);
+  if (!enableProximityFocus || baseSoft <= 2) {
+    const single = buildFeatherProfile(baseSoft, baseAlpha, blendMode);
+    return { getForPull: () => single };
+  }
+  const steps = 16;
+  const lut = new Array(steps + 1);
+  for (let i = 0; i <= steps; i++) {
+    const t = i / steps;
+    // Blízko pri cieli T jemne zaostrí okraje (až na 35 % východiskového rozmazania)
+    const soft = baseSoft * lerp(1.0, 0.35, t * t);
+    lut[i] = buildFeatherProfile(soft, baseAlpha, blendMode);
+  }
+  return {
+    getForPull: (wT) => lut[Math.round(clamp(wT, 0, 1) * steps)]
+  };
+}
+
 /**
  * Vykreslí jeden zorný kužeľ pre bod `points[ptIdx]`.
- * Podporuje smer na cieľ T aj priamo po trase, 18-vrstvové bočné rozmazanie okrajov,
+ * Podporuje smer na cieľ T, priamo po trase aj nelineárny príťah k cieľu T,
+ * 18-vrstvové bočné rozmazanie okrajov s optickým zaostrením pri cieli,
  * Slit-Wedge rez podkladu, šrafovanie aj voliteľné hairline obrysy.
  */
-function drawSingleWedge(ctx, points, ptIdx, target, W, H, gp, stops, enabledStops, scaleF, feather, underlayCanvas, sliceCvs, sliceCtx) {
-  const geom = computeGazeRayGeometry(points, ptIdx, target, W, H, scaleF, gp);
+function drawSingleWedge(ctx, points, ptIdx, target, maxTargetDist, W, H, gp, stops, enabledStops, scaleF, featherCache, underlayCanvas, sliceCvs, sliceCtx) {
+  const geom = computeGazeRayGeometry(points, ptIdx, target, maxTargetDist, W, H, scaleF, gp);
   if (!geom || geom.L < 2.5 * scaleF) return;
 
   const pt = points[ptIdx];
-  const { ax, ay, ux, uy, L, isTargetApex } = geom;
+  const { ax, ay, ux, uy, L, isTargetApex, proximity, targetPullWeight } = geom;
   const nx = -uy;
   const ny = ux;
+  const feather = featherCache.getForPull(targetPullWeight);
 
-  const alphaDeg = computeGazeAngleDeg(pt, gp);
+  const alphaDeg = computeGazeAngleDeg(pt, gp, proximity);
   const halfRadNominal = (clamp(alphaDeg, 1, 152) * Math.PI) / 360;
   // Mierne rozšírenie vonkajšej obálky pri mäkkom okraji zachová vizuálnu polovičnú šírku (FWHM)
   const halfRadOuter = Math.min(Math.PI * 0.46, halfRadNominal * feather.outerExpand);
@@ -491,12 +562,14 @@ export function renderGazeLayerToCanvas(layer, points, W, H, scaleF, {
   const p = layer.params || {};
   const gp = { ...getDefaultGazeParams(), ...(p.gazeParams || {}) };
   const target = resolveGazeTarget(points, W, H, gp);
+  const maxTargetDist = computeGazeMaxTargetDist(points, target);
   const stops = resolvePaletteStops(p);
   const enabledStops = p.enabledStops || [true, true, true, true];
   const indices = buildGazeSampleIndices(points, gp.sampleStep, progressFrac);
   const baseAlpha = clamp((gp.wedgeOpacity ?? 16) / 100, 0.01, 0.95);
   const blend = gp.wedgeBlend || 'screen';
-  const feather = buildFeatherProfile(gp.edgeSoftness, baseAlpha, blend);
+  const proxFocus = (gp.directionMode === 'hybrid' || gp.angleDriver === 'proximity-brake' || gp.angleDriver === 'proximity-pure');
+  const featherCache = buildFeatherCache(gp.edgeSoftness, baseAlpha, blend, proxFocus);
 
   let sliceCvs = null;
   let sliceCtx = null;
@@ -510,7 +583,7 @@ export function renderGazeLayerToCanvas(layer, points, W, H, scaleF, {
   ctx.save();
   ctx.globalCompositeOperation = blend;
   for (let k = 0; k < indices.length; k++) {
-    drawSingleWedge(ctx, points, indices[k], target, W, H, gp, stops, enabledStops, scaleF, feather, underlayCanvas, sliceCvs, sliceCtx);
+    drawSingleWedge(ctx, points, indices[k], target, maxTargetDist, W, H, gp, stops, enabledStops, scaleF, featherCache, underlayCanvas, sliceCvs, sliceCtx);
   }
   ctx.restore();
 
@@ -545,12 +618,14 @@ export function renderGazeLayerAsync(layer, points, W, H, scaleF, {
     const p = layer.params || {};
     const gp = { ...getDefaultGazeParams(), ...(p.gazeParams || {}) };
     const target = resolveGazeTarget(points, W, H, gp);
+    const maxTargetDist = computeGazeMaxTargetDist(points, target);
     const stops = resolvePaletteStops(p);
     const enabledStops = p.enabledStops || [true, true, true, true];
     const indices = buildGazeSampleIndices(points, gp.sampleStep, progressFrac);
     const baseAlpha = clamp((gp.wedgeOpacity ?? 16) / 100, 0.01, 0.95);
     const blend = gp.wedgeBlend || 'screen';
-    const feather = buildFeatherProfile(gp.edgeSoftness, baseAlpha, blend);
+    const proxFocus = (gp.directionMode === 'hybrid' || gp.angleDriver === 'proximity-brake' || gp.angleDriver === 'proximity-pure');
+    const featherCache = buildFeatherCache(gp.edgeSoftness, baseAlpha, blend, proxFocus);
 
     let sliceCvs = null;
     let sliceCtx = null;
@@ -573,7 +648,7 @@ export function renderGazeLayerAsync(layer, points, W, H, scaleF, {
       ctx.save();
       ctx.globalCompositeOperation = blend;
       while (cursor < indices.length && performance.now() - t0 < 22) {
-        drawSingleWedge(ctx, points, indices[cursor], target, W, H, gp, stops, enabledStops, scaleF, feather, underlayCanvas, sliceCvs, sliceCtx);
+        drawSingleWedge(ctx, points, indices[cursor], target, maxTargetDist, W, H, gp, stops, enabledStops, scaleF, featherCache, underlayCanvas, sliceCvs, sliceCtx);
         cursor += 1;
       }
       ctx.restore();

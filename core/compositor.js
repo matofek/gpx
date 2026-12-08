@@ -20,8 +20,8 @@ import { renderVectorLayerToCtx } from '../modules/layers/vector-renderer.js?v=2
 import { buildZipBlob, encodeCanvasToPsdLayer, buildPsdBlob, triggerBlobDownload } from './layered-export.js?v=2.13';
 import {
   renderGazeLayerToCanvas, renderGazeLayerAsync,
-  drawGazeTargetReticle, resolveGazeTarget
-} from '../modules/layers/gaze-layer.js?v=2.13';
+  drawGazeTargetReticle, resolveGazeTarget, isGazeTargetUsed
+} from '../modules/layers/gaze-layer.js?v=2.13.2';
 
 const imageCache = new Map();
 
@@ -1091,8 +1091,7 @@ export class Compositor {
     if (includeReticle && primarySlit && primarySlit.visible) {
       const entry = this.slitStore.get(primarySlit.id);
       if (entry?.isGaze && (this.showReticle || this.isPickingGazeTarget)) {
-        const dirMode = primarySlit.params?.gazeParams?.directionMode || 'target';
-        if (dirMode !== 'track-forward') {
+        if (isGazeTargetUsed(primarySlit.params?.gazeParams)) {
           const tgt = entry.target || resolveGazeTarget(entry.points, W, H, primarySlit.params?.gazeParams);
           const activePt = (!entry.isFinished && entry.hasRendered) ? entry.lastPoint : null;
           drawGazeTargetReticle(targetCtx, W, H, tgt, this.isPickingGazeTarget, activePt);

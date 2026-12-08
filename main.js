@@ -7,10 +7,10 @@ import { bus, EVENTS } from './core/events.js';
 import { registry } from './core/registry.js';
 import { saveStoredTracks, loadStoredTracks, clearStoredTracks, savePrefs, loadPrefs } from './core/persistence.js';
 import { gpxStore, parseGpxXml, buildFullTrack } from './core/gpx-store.js?v=2.13';
-import { layerStack, BLEND_MODES, LAYER_TYPE_META } from './core/layer-stack.js?v=2.13';
+import { layerStack, BLEND_MODES, LAYER_TYPE_META } from './core/layer-stack.js?v=2.13.2';
 import { stepSlitSimulation, updateBladeEdgeMask } from './core/slit-engine.js?v=2.13';
 import { getScannerMaxCursor } from './core/slit-geometry.js';
-import { Compositor, getExportDimensions } from './core/compositor.js?v=2.13';
+import { Compositor, getExportDimensions } from './core/compositor.js?v=2.13.2';
 import { buildSchemaControls } from './core/ui-builder.js';
 
 import { register as regImpasto } from './modules/brushes/impasto.js';
@@ -31,8 +31,8 @@ import { HistoryManager } from './core/history.js?v=2.13';
 import { loadCustomFontFile, ensureLayerFontsLoaded } from './core/font-manager.js?v=2.13';
 import {
   register as regGaze, getDefaultGazeParams, computeGazeAngleDeg,
-  resolveGazeTarget, canvasPointToTargetOffset
-} from './modules/layers/gaze-layer.js?v=2.13';
+  resolveGazeTarget, canvasPointToTargetOffset, isGazeTargetUsed, computeGazeProximityAtPoint
+} from './modules/layers/gaze-layer.js?v=2.13.2';
 
 regImpasto(registry); regStretch(registry); regToner(registry);
 regMagnet(registry); regWetInk(registry);
@@ -273,7 +273,8 @@ function syncHudFromActiveSlit() {
       app.live.km = Math.max(0, (pt.distM - track.activeCropped.startM) / 1000);
       app.live.speed = pt.speed; app.live.grade = pt.grade;
       app.live.ele = pt.eleSmooth; app.live.hr = pt.hr;
-      app.live.retPct = Math.round(computeGazeAngleDeg(pt, gp));
+      const prox = entry.target ? computeGazeProximityAtPoint(entry.points, pt, entry.target) : 0;
+      app.live.retPct = Math.round(computeGazeAngleDeg(pt, gp, prox));
     } else {
       app.live.km = 0;
       app.live.retPct = gp.minAngle ?? 6;
@@ -909,8 +910,10 @@ function renderGazeInspector(layer, rebuildThis) {
     }
   };
 
-  const isForwardOnly = gp.directionMode === 'track-forward';
+  const usesTarget = isGazeTargetUsed(gp);
+  const isForwardOnly = !usesTarget;
   const usesLookAhead = gp.directionMode === 'track-forward' || gp.directionMode === 'hybrid';
+  const usesPullCurve = gp.directionMode === 'hybrid' || gp.angleDriver === 'proximity-brake' || gp.angleDriver === 'proximity-pure';
 
   // Sekcia A: Smer pohľadu & Cieľový bod T
   const secT = document.createElement('div');
@@ -929,13 +932,18 @@ function renderGazeInspector(layer, rebuildThis) {
       <select id="gazeDirModeSel">
         <option value="target" ${gp.directionMode === 'target' ? 'selected' : ''}>K cieľu T (Harbor Gaze)</option>
         <option value="track-forward" ${gp.directionMode === 'track-forward' ? 'selected' : ''}>Priamo po trase (smer jazdy)</option>
-        <option value="hybrid" ${gp.directionMode === 'hybrid' ? 'selected' : ''}>Kombinovaný (po trase → plynulo k cieľu T)</option>
+        <option value="hybrid" ${gp.directionMode === 'hybrid' ? 'selected' : ''}>Kombinovaný (po trase → príťah k cieľu T)</option>
       </select>
     </div>
 
     <div class="control-group ${usesLookAhead ? '' : 'hidden'}" id="gazeLookAheadWrap">
       <div class="control-row"><label class="control-label">Výhľad dopredu po trase</label><span class="control-val" id="gazeLookAheadVal">${gp.lookAhead ?? 6} b.</span></div>
       <input type="range" id="gazeLookAhead" min="0" max="30" step="1" value="${gp.lookAhead ?? 6}" />
+    </div>
+
+    <div class="control-group ${usesPullCurve ? '' : 'hidden'}" id="gazePullCurveWrap">
+      <div class="control-row"><label class="control-label">Krivka príťahu k cieľu T</label><span class="control-val" id="gazePullCurveVal">${Number(gp.targetPullCurve ?? 1.8).toFixed(1)}×</span></div>
+      <input type="range" id="gazePullCurve" min="0.5" max="4.0" step="0.1" value="${gp.targetPullCurve ?? 1.8}" />
     </div>
 
     <div id="gazeTargetControls" class="${isForwardOnly ? 'hidden' : ''}">
@@ -974,13 +982,18 @@ function renderGazeInspector(layer, rebuildThis) {
   secT.querySelector('#gazeTrackSel').addEventListener('change', (e) => { p.trackId = e.target.value || null; rebuildThis(); });
   secT.querySelector('#gazeDirModeSel').addEventListener('change', (e) => {
     gp.directionMode = e.target.value;
-    if (gp.directionMode === 'track-forward' && app.isPickingGazeTarget) setGazePickMode(false);
+    if (!isGazeTargetUsed(gp) && app.isPickingGazeTarget) setGazePickMode(false);
     renderLayerInspector();
     liveRedrawGaze(false);
   });
   secT.querySelector('#gazeLookAhead').addEventListener('input', (e) => {
     gp.lookAhead = +e.target.value;
     secT.querySelector('#gazeLookAheadVal').textContent = `${gp.lookAhead} b.`;
+    liveRedrawGaze(false);
+  });
+  secT.querySelector('#gazePullCurve').addEventListener('input', (e) => {
+    gp.targetPullCurve = +e.target.value;
+    secT.querySelector('#gazePullCurveVal').textContent = `${gp.targetPullCurve.toFixed(1)}×`;
     liveRedrawGaze(false);
   });
   secT.querySelector('#gazeAnchorSel').addEventListener('change', (e) => {
@@ -1015,6 +1028,8 @@ function renderGazeInspector(layer, rebuildThis) {
     <div class="control-group">
       <label class="control-label" style="display:block; margin-bottom:4px;">Šírku kužeľa (uhol α) riadi</label>
       <select id="gazeAngleDriver">
+        <option value="proximity-brake" ${gp.angleDriver === 'proximity-brake' ? 'selected' : ''}>Blízkosť k cieľu T + brzdenie (kombinácia)</option>
+        <option value="proximity-pure" ${gp.angleDriver === 'proximity-pure' ? 'selected' : ''}>Čistá blízkosť k cieľu T</option>
         <option value="braking-narrow" ${(gp.angleDriver || 'braking-narrow') === 'braking-narrow' ? 'selected' : ''}>Brzdenie &amp; zákruta zužujú kužeľ (sústredenie)</option>
         <option value="braking-pure" ${gp.angleDriver === 'braking-pure' ? 'selected' : ''}>Iba brzdenie Δv zužuje kužeľ</option>
         <option value="speed-tunnel" ${gp.angleDriver === 'speed-tunnel' ? 'selected' : ''}>Vysoká rýchlosť zužuje kužeľ (tunelové videnie)</option>
@@ -1044,7 +1059,12 @@ function renderGazeInspector(layer, rebuildThis) {
   `;
   el.layerInspector.appendChild(secG);
 
-  secG.querySelector('#gazeAngleDriver').addEventListener('change', (e) => { gp.angleDriver = e.target.value; liveRedrawGaze(false); });
+  secG.querySelector('#gazeAngleDriver').addEventListener('change', (e) => {
+    gp.angleDriver = e.target.value;
+    if (!isGazeTargetUsed(gp) && app.isPickingGazeTarget) setGazePickMode(false);
+    renderLayerInspector();
+    liveRedrawGaze(false);
+  });
   secG.querySelector('#gazeMinAng').addEventListener('input', (e) => {
     gp.minAngle = +e.target.value;
     if (gp.maxAngle < gp.minAngle) { gp.maxAngle = gp.minAngle; secG.querySelector('#gazeMaxAng').value = gp.maxAngle; secG.querySelector('#gazeMaxAngVal').textContent = `${gp.maxAngle}°`; }
@@ -2595,7 +2615,7 @@ function bindEvents() {
     if (e.target.closest('.zoom-controls') || e.target.closest('.render-overlay')) return;
 
     const { layer, entry } = getActiveSlitPair();
-    if (layer && layer.visible && entry && entry.isGaze && layer.params?.gazeParams?.directionMode !== 'track-forward') {
+    if (layer && layer.visible && entry && entry.isGaze && isGazeTargetUsed(layer.params?.gazeParams)) {
       let grabTarget = app.isPickingGazeTarget;
       if (!grabTarget && compositor.showReticle) {
         const cPt = clientToCanvasCoords(e.clientX, e.clientY);
