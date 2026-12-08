@@ -777,13 +777,24 @@ function renderLayerInspector() {
   else if (layer.type === 'footer') renderFooterInspector(layer);
 }
 
+function mergeDefaultsInPlace(target, defaults) {
+  if (!target || !defaults || typeof defaults !== 'object') return target;
+  for (const [k, v] of Object.entries(defaults)) {
+    if (target[k] === undefined) target[k] = v;
+  }
+  return target;
+}
+
 function hydrateSlitParams(layer) {
   if (!layer || layer.type !== 'slit') return;
   const p = layer.params;
   if (!p.slitMode) p.slitMode = 'slit';
-  p.brushParams = { ...registry.getDefaults('brushes', p.brushId), ...(p.brushParams || {}) };
-  p.scannerParams = { ...registry.getDefaults('scanners', p.scannerId), ...(p.scannerParams || {}) };
-  p.gazeParams = { ...getDefaultGazeParams(), ...(p.gazeParams || {}) };
+  if (!p.brushParams || typeof p.brushParams !== 'object') p.brushParams = {};
+  if (!p.scannerParams || typeof p.scannerParams !== 'object') p.scannerParams = {};
+  if (!p.gazeParams || typeof p.gazeParams !== 'object') p.gazeParams = {};
+  mergeDefaultsInPlace(p.brushParams, registry.getDefaults('brushes', p.brushId));
+  mergeDefaultsInPlace(p.scannerParams, registry.getDefaults('scanners', p.scannerId));
+  mergeDefaultsInPlace(p.gazeParams, getDefaultGazeParams());
 }
 
 function renderPaletteSectionForSlitLayer(layer, rebuildThis) {
@@ -889,8 +900,10 @@ function renderGazeInspector(layer, rebuildThis) {
     if (!reinitUnderlay && entry && entry.isGaze) {
       const frac = entry.hasRendered ? entry.progress : 1.0;
       compositor.renderGazeEntry(entry, frac, false);
-      compositor.composeToDisplay(displayCtx, true);
-      syncHudFromActiveSlit();
+      compositor.ensureStaticCaches().then(() => {
+        compositor.composeToDisplay(displayCtx, true);
+        syncHudFromActiveSlit();
+      });
     } else {
       rebuildThis();
     }
@@ -1212,7 +1225,7 @@ function renderSlitInspector(layer) {
     const btn = e.target.closest('.media-card'); if (!btn) return;
     p.brushId = btn.dataset.brush;
     sec1.querySelectorAll('.media-card').forEach(b => b.classList.toggle('active', b === btn));
-    p.brushParams = { ...registry.getDefaults('brushes', p.brushId), ...p.brushParams };
+    if (!p.brushParams) p.brushParams = {}; mergeDefaultsInPlace(p.brushParams, registry.getDefaults('brushes', p.brushId));
     renderBrushExtra(); rebuildThis();
   });
   sec1.querySelector('#slitRet').addEventListener('input', (e) => { p.retention = +e.target.value; sec1.querySelector('#slitRetVal').textContent = `${p.retention}%`; debouncedRebuildActiveSlit(); });
@@ -1273,7 +1286,7 @@ function renderSlitInspector(layer) {
 
   sec2.querySelector('#slitScannerSel').addEventListener('change', (e) => {
     p.scannerId = e.target.value;
-    p.scannerParams = { ...registry.getDefaults('scanners', p.scannerId), ...p.scannerParams };
+    if (!p.scannerParams) p.scannerParams = {}; mergeDefaultsInPlace(p.scannerParams, registry.getDefaults('scanners', p.scannerId));
     renderScannerExtra(); rebuildThis();
   });
   sec2.querySelector('#slitAngleQuickWrap').addEventListener('click', (e) => {
@@ -1294,7 +1307,7 @@ function renderSlitInspector(layer) {
 
 
 function renderShapesInspector(layer) {
-  layer.params = { ...getDefaultShapesParams(), ...(layer.params || {}) };
+  if (!layer.params) layer.params = {}; mergeDefaultsInPlace(layer.params, getDefaultShapesParams());
   const p = layer.params;
   if (!p.customColors) p.customColors = getDefaultShapesParams().customColors;
   if (!Array.isArray(p.enabledStops) || p.enabledStops.length !== 4) p.enabledStops = [true, true, true, true];
@@ -1757,7 +1770,7 @@ function renderPaperInspector(layer) {
 }
 
 function renderVectorInspector(layer) {
-  layer.params = { ...getDefaultVectorParams(), ...(layer.params || {}) };
+  if (!layer.params) layer.params = {}; mergeDefaultsInPlace(layer.params, getDefaultVectorParams());
   const p = layer.params;
   const redraw = () => compositor.composeToDisplay(displayCtx, true);
 
