@@ -3,10 +3,10 @@
  * ========================================================================== */
 
 import { bus, EVENTS } from './events.js';
-import { createId, deepClone, DEFAULT_PALETTES, rgbToHex } from './utils.js?v=2.12';
-import { getDefaultGazeParams } from '../modules/layers/gaze-layer.js?v=2.12';
-import { getDefaultShapesParams } from '../modules/layers/shapes-layer.js?v=2.12';
-import { getDefaultVectorParams } from '../modules/layers/vector-renderer.js?v=2.12';
+import { createId, deepClone, DEFAULT_PALETTES, rgbToHex } from './utils.js?v=2.13';
+import { getDefaultGazeParams } from '../modules/layers/gaze-layer.js?v=2.13';
+import { getDefaultShapesParams } from '../modules/layers/shapes-layer.js?v=2.13';
+import { getDefaultVectorParams } from '../modules/layers/vector-renderer.js?v=2.13';
 
 export const BLEND_MODES = [
   { value: 'source-over', label: 'Normálny (source-over)' },

@@ -2,7 +2,7 @@
  * ŠTRBINA // GPX v2 — Štetec: Mokrý toner (1D kapilárna difúzia, fyzika v1)
  * ========================================================================== */
 
-import { clamp, fastNoise } from '../../core/utils.js?v=2.12';
+import { clamp, fastNoise } from '../../core/utils.js?v=2.13';
 
 function diffuse1DBlade(rArr, gArr, bArr, aArr, tmpR, tmpG, tmpB, tmpA, samples, dStep, diff) {
   for (let k = dStep; k < samples - dStep; k++) {

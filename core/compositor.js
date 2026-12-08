@@ -8,19 +8,20 @@
 import {
   ASPECTS, DEFAULT_PALETTES, clamp, hexToRgb, isDarkColor,
   sampleColorStops, getPointMetricNorm, fastNoise, slugify
-} from './utils.js?v=2.12';
+} from './utils.js?v=2.13';
 import { registry } from './registry.js';
-import { createSlitSimulation, stepSlitSimulation } from './slit-engine.js?v=2.12';
+import { createSlitSimulation, stepSlitSimulation } from './slit-engine.js?v=2.13';
 import { getScannerMaxCursor } from './slit-geometry.js';
-import { renderTerrainLayerToCanvas } from '../modules/layers/terrain-layer.js?v=2.12';
-import { renderBleedLayerToCanvas } from '../modules/layers/bleed-layer.js?v=2.12';
-import { renderPowderLayerToCanvas, renderPowderLayerAsync } from '../modules/layers/powder-layer.js?v=2.12';
-import { renderShapesLayerToCanvas, renderShapesLayerAsync } from '../modules/layers/shapes-layer.js?v=2.12';
-import { renderVectorLayerToCtx } from '../modules/layers/vector-renderer.js?v=2.12';
+import { renderTerrainLayerToCanvas } from '../modules/layers/terrain-layer.js?v=2.13';
+import { renderBleedLayerToCanvas } from '../modules/layers/bleed-layer.js?v=2.13';
+import { renderPowderLayerToCanvas, renderPowderLayerAsync } from '../modules/layers/powder-layer.js?v=2.13';
+import { renderShapesLayerToCanvas, renderShapesLayerAsync } from '../modules/layers/shapes-layer.js?v=2.13';
+import { renderVectorLayerToCtx } from '../modules/layers/vector-renderer.js?v=2.13';
+import { buildZipBlob, encodeCanvasToPsdLayer, buildPsdBlob, triggerBlobDownload } from './layered-export.js?v=2.13';
 import {
   renderGazeLayerToCanvas, renderGazeLayerAsync,
   drawGazeTargetReticle, resolveGazeTarget
-} from '../modules/layers/gaze-layer.js?v=2.12';
+} from '../modules/layers/gaze-layer.js?v=2.13';
 
 const imageCache = new Map();
 
@@ -248,7 +249,7 @@ export function getExportDimensions(aspectKey, exportPreset) {
 function runSlitInWorkerOrFallback(job, onProgress, isCancelled) {
   return new Promise((resolve, reject) => {
     let worker = null;
-    try { worker = new Worker(new URL('./export-worker.js?v=2.12', import.meta.url), { type: 'module' }); }
+    try { worker = new Worker(new URL('./export-worker.js?v=2.13', import.meta.url), { type: 'module' }); }
     catch (_err) { worker = null; }
 
     if (worker) {
@@ -1395,6 +1396,361 @@ export class Compositor {
       return dim;
     } catch (err) {
       releaseCanvas(simCanvas);
+      throw err;
+    }
+  }
+
+  /** Pomocný prevod canvasu na PNG Uint8Array s okamžitým uvoľnením plátna */
+  _canvasToPngBytes(canvas, releaseAfter = true) {
+    return new Promise((resolve, reject) => {
+      canvas.toBlob(async (blob) => {
+        if (releaseAfter) releaseCanvas(canvas);
+        if (!blob) {
+          reject(new Error('Prehliadač nedokázal zakódovať vrstvu do PNG (skúste nižšie DPI).'));
+          return;
+        }
+        try {
+          const ab = await blob.arrayBuffer();
+          resolve(new Uint8Array(ab));
+        } catch (err) {
+          reject(err);
+        }
+      }, 'image/png');
+    });
+  }
+
+  /**
+   * Spoločný izolovaný render všetkých viditeľných vrstiev BEZ prelínania (každá na čisté
+   * priehľadné plátno) s plnou podporou ZIP (očíslované zhora nadol) aj natívneho PSD.
+   * `mode`: 'zip' | 'psd'
+   */
+  async exportLayered(aspectKey, exportPreset, mode = 'zip', { onProgress, isCancelled } = {}) {
+    const dim = getExportDimensions(aspectKey, exportPreset);
+    const fnameBase = slugify(this.gpxStore.getActive()?.name || 'trasa');
+    const asp = ASPECTS[aspectKey] || ASPECTS['b1-portrait'];
+    const isPreview = exportPreset === 'preview-1x';
+
+    // Pre ZIP vieme škálovať na plné outW×outH (až 300 DPI) lebo každú vrstvu ihneď uvoľníme;
+    // pre PSD držíme simW×simH (až 150 DPI, 4175×5906 px) s presným simDpi v hlavičke -> 100 % stabilné bez OOM
+    const simW = isPreview ? this.W : dim.simW;
+    const simH = isPreview ? this.H : dim.simH;
+    const outW = (mode === 'zip' && !isPreview) ? dim.outW : simW;
+    const outH = (mode === 'zip' && !isPreview) ? dim.outH : simH;
+    const exportDpi = isPreview ? 72 : (mode === 'psd' ? dim.simDpi : dim.dpi);
+    const scaleF = Math.min(simW, simH) / Math.min(asp.w, asp.h);
+    const showFooter = this.hasFooterMargin();
+    const darkBg = this.isDarkPaper();
+
+    const layers = this.layerStack.getAll();
+    const visibleLayers = layers.filter(l => l.visible);
+    if (visibleLayers.length === 0) {
+      throw new Error('V zásobníku nie je žiadna viditeľná vrstva na export.');
+    }
+
+    // Zložené referenčné plátno (potrebné pre affectUnderlay štrbín aj pre PSD composite náhľad)
+    const compCanvas = document.createElement('canvas');
+    compCanvas.width = simW; compCanvas.height = simH;
+    const compCtx = compCanvas.getContext('2d', { willReadFrequently: true });
+
+    const hasDirectPixelSlit = visibleLayers.some(l => {
+      if (l.type !== 'slit' || l.params?.slitMode === 'gaze' || l.params?.affectUnderlay === false) return false;
+      const b = registry.getBrush(l.params.brushId) || registry.getBrush('impasto');
+      return !!b?.needsBgSource;
+    });
+    const hasGrainSensitiveSmear = !hasDirectPixelSlit && visibleLayers.some(l => {
+      if (l.type !== 'slit' || l.params?.slitMode === 'gaze' || l.params?.affectUnderlay === false) return false;
+      const b = registry.getBrush(l.params.brushId) || registry.getBrush('impasto');
+      return b?.supportsUnderlaySmear !== false && !b?.needsBgSource;
+    });
+
+    // Zbierame výstupy zdola nahor (index 0 = najspodnejšia vrstva, posledný = najvrchnejšia)
+    const zipItemsBottomToTop = [];
+    const psdLayersBottomToTop = [];
+    let hasNonPaperUnderlay = false;
+
+    const pushLayerOutput = async (layerCvs, meta) => {
+      if (mode === 'zip') {
+        let finalCvs = layerCvs;
+        if (layerCvs.width !== outW || layerCvs.height !== outH) {
+          finalCvs = document.createElement('canvas');
+          finalCvs.width = outW; finalCvs.height = outH;
+          const fctx = finalCvs.getContext('2d');
+          fctx.imageSmoothingEnabled = true;
+          fctx.imageSmoothingQuality = 'high';
+          fctx.drawImage(layerCvs, 0, 0, outW, outH);
+          releaseCanvas(layerCvs);
+        }
+        const pngBytes = await this._canvasToPngBytes(finalCvs, true);
+        zipItemsBottomToTop.push({
+          name: meta.name,
+          suffix: meta.suffix || '',
+          opacity: meta.opacity ?? 100,
+          blendMode: meta.blendMode || 'source-over',
+          bytes: pngBytes
+        });
+      } else {
+        // PSD: zakódujeme priamo do RLE + bounding box a plátno okamžite uvoľníme
+        const encoded = encodeCanvasToPsdLayer(layerCvs, meta);
+        releaseCanvas(layerCvs);
+        psdLayersBottomToTop.push(encoded);
+      }
+    };
+
+    try {
+      const total = visibleLayers.length;
+      for (let vIdx = 0; vIdx < total; vIdx++) {
+        const layer = visibleLayers[vIdx];
+        if (isCancelled && isCancelled()) throw new Error('CANCELLED');
+
+        const basePct = Math.round((vIdx / total) * 88);
+        if (onProgress) {
+          onProgress(Math.max(3, basePct), `${mode === 'psd' ? 'PSD' : 'ZIP'} vrstva ${vIdx + 1}/${total}: ${layer.name}...`);
+        }
+
+        const op = clamp((layer.opacity ?? 100) / 100, 0, 1);
+        const blend = layer.blendMode || 'source-over';
+        const layerMeta = { name: layer.name, opacity: layer.opacity ?? 100, blendMode: blend, visible: true };
+
+        if (layer.type === 'paper') {
+          const pCvs = document.createElement('canvas');
+          pCvs.width = simW; pCvs.height = simH;
+          if (hasGrainSensitiveSmear) {
+            drawPaperFlatColor(pCvs.getContext('2d'), simW, simH, layer);
+          } else {
+            drawPaperLayer(pCvs.getContext('2d'), simW, simH, layer);
+          }
+          compCtx.save(); compCtx.globalAlpha = op; compCtx.globalCompositeOperation = blend; compCtx.drawImage(pCvs, 0, 0); compCtx.restore();
+          await pushLayerOutput(pCvs, layerMeta);
+        } else if (layer.type === 'image') {
+          if (!layer.params?.dataUrl) continue;
+          const img = await loadImageElement(layer.params.dataUrl).catch(() => null);
+          if (!img) continue;
+          const fit = layer.params.fit || 'cover';
+          const iCvs = document.createElement('canvas');
+          iCvs.width = simW; iCvs.height = simH;
+          drawImageFitted(iCvs.getContext('2d'), img, simW, simH, fit);
+          compCtx.save(); compCtx.globalAlpha = op; compCtx.globalCompositeOperation = blend; compCtx.drawImage(iCvs, 0, 0); compCtx.restore();
+          hasNonPaperUnderlay = true;
+          await pushLayerOutput(iCvs, layerMeta);
+        } else if (layer.type === 'terrain') {
+          const track = this.gpxStore.getById(layer.params?.trackId);
+          const { geo } = this.gpxStore.project(track?.id, simW, simH, showFooter);
+          if (!geo) continue;
+          let tCvs = null;
+          try {
+            const res = await renderTerrainLayerToCanvas(layer, track, geo, simW, simH, scaleF, !isPreview);
+            tCvs = res.canvas;
+          } catch (_err) {
+            const cached = this.terrainCacheByLayer.get(layer.id)?.canvas;
+            if (cached) {
+              tCvs = document.createElement('canvas');
+              tCvs.width = simW; tCvs.height = simH;
+              tCvs.getContext('2d').drawImage(cached, 0, 0, simW, simH);
+            }
+          }
+          if (tCvs) {
+            compCtx.save(); compCtx.globalAlpha = op; compCtx.globalCompositeOperation = blend; compCtx.drawImage(tCvs, 0, 0); compCtx.restore();
+            hasNonPaperUnderlay = true;
+            await pushLayerOutput(tCvs, layerMeta);
+          }
+        } else if (layer.type === 'bleed') {
+          const track = this.gpxStore.getById(layer.params?.trackId);
+          const { points } = this.gpxStore.project(track?.id, simW, simH, showFooter);
+          const bCvs = renderBleedLayerToCanvas(layer, points, simW, simH, scaleF, !isPreview);
+          compCtx.save(); compCtx.globalAlpha = op; compCtx.globalCompositeOperation = blend; compCtx.drawImage(bCvs, 0, 0); compCtx.restore();
+          hasNonPaperUnderlay = true;
+          await pushLayerOutput(bCvs, layerMeta);
+        } else if (layer.type === 'powder') {
+          const track = this.gpxStore.getById(layer.params?.trackId);
+          const { points, geo } = this.gpxStore.project(track?.id, simW, simH, showFooter);
+          if (!geo) continue;
+          const pCvs = await renderPowderLayerAsync(layer, points, geo, simW, simH, scaleF, {
+            onProgress: (pct) => {
+              if (onProgress) onProgress(Math.min(88, basePct + Math.round((pct / 100) * (88 / total))), `Prach & Reliéf · ${pct}%`);
+            },
+            isCancelled
+          });
+          compCtx.save(); compCtx.globalAlpha = op; compCtx.globalCompositeOperation = blend; compCtx.drawImage(pCvs, 0, 0); compCtx.restore();
+          hasNonPaperUnderlay = true;
+          await pushLayerOutput(pCvs, layerMeta);
+        } else if (layer.type === 'shapes') {
+          const track = this.gpxStore.getById(layer.params?.trackId);
+          const { points } = this.gpxStore.project(track?.id, simW, simH, showFooter);
+          const sCvs = await renderShapesLayerAsync(layer, points, simW, simH, scaleF, {
+            onProgress: (pct) => {
+              if (onProgress) onProgress(Math.min(88, basePct + Math.round((pct / 100) * (88 / total))), `Tvary po trase · ${pct}%`);
+            },
+            isCancelled
+          });
+          compCtx.save(); compCtx.globalAlpha = op; compCtx.globalCompositeOperation = blend; compCtx.drawImage(sCvs, 0, 0); compCtx.restore();
+          hasNonPaperUnderlay = true;
+          await pushLayerOutput(sCvs, layerMeta);
+        } else if (layer.type === 'slit' && layer.params?.slitMode === 'gaze') {
+          const previewEntry = this.slitStore.get(layer.id);
+          const targetFrac = (previewEntry && !previewEntry.isLiveSlice && previewEntry.progress > 0.01) ? previewEntry.progress : 1.0;
+          const track = this.gpxStore.getById(layer.params?.trackId);
+          const { points } = this.gpxStore.project(track?.id, simW, simH, showFooter);
+          const needUnderlay = layer.params?.gazeParams?.textureMode === 'slit-wedge' && hasNonPaperUnderlay;
+          const gCvs = await renderGazeLayerAsync(layer, points, simW, simH, scaleF, {
+            progressFrac: targetFrac,
+            underlayCanvas: needUnderlay ? compCanvas : null,
+            onProgress: (pct) => {
+              if (onProgress) onProgress(Math.min(88, basePct + Math.round((pct / 100) * (88 / total))), `Zorný kužeľ · ${pct}%`);
+            },
+            isCancelled
+          });
+          compCtx.save(); compCtx.globalAlpha = op; compCtx.globalCompositeOperation = blend; compCtx.drawImage(gCvs, 0, 0); compCtx.restore();
+          hasNonPaperUnderlay = true;
+          await pushLayerOutput(gCvs, layerMeta);
+        } else if (layer.type === 'slit') {
+          const track = this.gpxStore.getById(layer.params?.trackId);
+          const { points } = this.gpxStore.project(track?.id, simW, simH, showFooter);
+          const brush = registry.getBrush(layer.params.brushId) || registry.getBrush('impasto');
+          const brushSmearsBg = brush?.supportsUnderlaySmear !== false;
+          const needRoute = layer.params.drawRoute !== false && brush?.needsRoutePixels !== false;
+
+          let routePixels = null;
+          if (needRoute) {
+            const { canvas: rCvs, pixels } = rasterizeRouteForSlit(points, simW, simH, scaleF, layer.params);
+            routePixels = new Uint8ClampedArray(pixels);
+            releaseCanvas(rCvs);
+          }
+
+          const previewEntry = this.slitStore.get(layer.id);
+          const hasBakedPreviewUnderlay = !!(
+            layer.params.affectUnderlay !== false &&
+            previewEntry && previewEntry.hasRendered &&
+            previewEntry.hasUnderlayCapture && previewEntry.bgCanvas
+          );
+          const useBakedUnderlayFallback = (!hasNonPaperUnderlay && hasBakedPreviewUnderlay);
+
+          if (useBakedUnderlayFallback) {
+            const bCvs = document.createElement('canvas');
+            bCvs.width = simW; bCvs.height = simH;
+            const bctx = bCvs.getContext('2d');
+            bctx.imageSmoothingEnabled = true;
+            bctx.imageSmoothingQuality = 'high';
+            bctx.drawImage(previewEntry.bgCanvas, 0, 0, simW, simH);
+            compCtx.save(); compCtx.globalAlpha = op; compCtx.globalCompositeOperation = 'source-over'; compCtx.drawImage(bCvs, 0, 0); compCtx.restore();
+            hasNonPaperUnderlay = true;
+            await pushLayerOutput(bCvs, { ...layerMeta, name: `${layer.name} (podklad)`, suffix: 'podklad', blendMode: 'source-over' });
+          }
+
+          const allowDirectOnPaper = !!brush?.needsBgSource;
+          const shouldSmearBg = !useBakedUnderlayFallback && !!(
+            layer.params.affectUnderlay !== false &&
+            brushSmearsBg &&
+            (hasNonPaperUnderlay || allowDirectOnPaper)
+          );
+
+          const bgPixels = shouldSmearBg
+            ? new Uint8ClampedArray(compCtx.getImageData(0, 0, simW, simH).data)
+            : null;
+          const targetFrac = (previewEntry && !previewEntry.isLiveSlice && previewEntry.progress > 0.01) ? previewEntry.progress : 1.0;
+
+          if (shouldSmearBg || layer.params.drawRoute !== false) {
+            const res = await runSlitInWorkerOrFallback(
+              { W: simW, H: simH, scaleF, points, hasHr: track ? track.hasHr : false, routePixels, bgPixels, cfg: layer.params, targetFrac },
+              (pct) => {
+                if (onProgress) onProgress(Math.min(88, basePct + Math.round((pct / 100) * (88 / total))), `Štrbina ${layer.name} · ${pct}%`);
+              },
+              isCancelled
+            );
+
+            const hasBothParts = !!(shouldSmearBg && res.bgPixels && layer.params.drawRoute !== false && res.paintA && res.paintA.length > 0);
+
+            if (shouldSmearBg && res.bgPixels) {
+              const bgCvs = document.createElement('canvas');
+              bgCvs.width = simW; bgCvs.height = simH;
+              bgCvs.getContext('2d').putImageData(new ImageData(res.bgPixels, simW, simH), 0, 0);
+              compCtx.save(); compCtx.globalAlpha = op; compCtx.globalCompositeOperation = 'source-over'; compCtx.drawImage(bgCvs, 0, 0); compCtx.restore();
+              hasNonPaperUnderlay = true;
+              await pushLayerOutput(bgCvs, {
+                ...layerMeta,
+                name: hasBothParts ? `${layer.name} (podklad)` : layer.name,
+                suffix: hasBothParts ? 'podklad' : '',
+                blendMode: 'source-over'
+              });
+            }
+
+            if (layer.params.drawRoute !== false && res.paintA && res.paintA.length > 0) {
+              const { canvas: pCvs } = paintBuffersToCanvas(res.paintR, res.paintG, res.paintB, res.paintA, simW, simH);
+              compCtx.save(); compCtx.globalAlpha = op; compCtx.globalCompositeOperation = blend; compCtx.drawImage(pCvs, 0, 0); compCtx.restore();
+              hasNonPaperUnderlay = true;
+              await pushLayerOutput(pCvs, {
+                ...layerMeta,
+                name: hasBothParts ? `${layer.name} (pigment)` : layer.name,
+                suffix: hasBothParts ? 'pigment' : ''
+              });
+            }
+          }
+        } else if (layer.type === 'vector') {
+          const track = this.gpxStore.getById(layer.params?.trackId);
+          // Do compCtx kreslíme na simW×simH; samotnú vrstvu vykreslíme priamo na cieľové outW×outH pri plnom krytí 100 %!
+          const simPts = this.gpxStore.project(track?.id, simW, simH, showFooter).points;
+          drawVectorLayer(compCtx, simW, simH, simPts, layer, darkBg);
+          hasNonPaperUnderlay = true;
+
+          const vCvs = document.createElement('canvas');
+          vCvs.width = outW; vCvs.height = outH;
+          const outPts = (outW === simW && outH === simH) ? simPts : this.gpxStore.project(track?.id, outW, outH, showFooter).points;
+          const cleanLayer = { ...layer, opacity: 100, blendMode: 'source-over' };
+          drawVectorLayer(vCvs.getContext('2d'), outW, outH, outPts, cleanLayer, darkBg);
+          await pushLayerOutput(vCvs, layerMeta);
+        } else if (layer.type === 'footer') {
+          const track = this.gpxStore.getById(layer.params?.trackId);
+          const primarySlit = this.layerStack.getPrimarySlitLayer();
+          drawFooterLayer(compCtx, simW, simH, track, this.gpxStore.transform, primarySlit, layer, darkBg);
+
+          const fCvs = document.createElement('canvas');
+          fCvs.width = outW; fCvs.height = outH;
+          const cleanLayer = { ...layer, opacity: 100, blendMode: 'source-over' };
+          drawFooterLayer(fCvs.getContext('2d'), outW, outH, track, this.gpxStore.transform, primarySlit, cleanLayer, darkBg);
+          await pushLayerOutput(fCvs, layerMeta);
+        }
+      }
+
+      if (mode === 'zip') {
+        if (onProgress) onProgress(94, 'Balím očíslované PNG vrstvy do ZIP archívu...');
+        // ZORADENIE OD NAJVRCHNEJŠEJ (01_) PO NAJSPODNEJŠIU (NN_)!
+        const topToBottom = zipItemsBottomToTop.slice().reverse();
+        const padDigits = Math.max(2, String(topToBottom.length).length);
+        const zipEntries = [];
+        const manifestLines = [
+          `ŠTRBINA // GPX — Export jednotlivých vrstiev bez prelínania`,
+          `Rozlíšenie: ${outW} × ${outH} px (${exportDpi} DPI)`,
+          `Poradie: od najvrchnejšej (01) po najspodnejšiu (${String(topToBottom.length).padStart(padDigits, '0')})`,
+          `------------------------------------------------------------`
+        ];
+
+        topToBottom.forEach((item, i) => {
+          const num = String(i + 1).padStart(padDigits, '0');
+          const safeName = slugify(item.name || 'vrstva');
+          const fileName = `${num}_${safeName}.png`;
+          zipEntries.push({ name: fileName, bytes: item.bytes });
+          manifestLines.push(`${fileName}  |  "${item.name}"  |  krytie: ${item.opacity}%  |  prelínanie: ${item.blendMode}`);
+        });
+
+        zipEntries.unshift({
+          name: '00_vrstvy-info.txt',
+          bytes: new TextEncoder().encode(manifestLines.join('\n') + '\n')
+        });
+
+        const zipBlob = buildZipBlob(zipEntries);
+        releaseCanvas(compCanvas);
+        if (onProgress) onProgress(100, 'Hotovo!');
+        triggerBlobDownload(zipBlob, `strbina-${fnameBase}-vrstvy-${exportDpi}dpi-${outW}x${outH}.zip`);
+        return { outW, outH, dpi: exportDpi, layerCount: topToBottom.length };
+      } else {
+        if (onProgress) onProgress(93, `Zostavujem natívne PSD (${psdLayersBottomToTop.length} vrstiev, ${simW}×${simH})...`);
+        const psdBlob = buildPsdBlob(simW, simH, exportDpi, psdLayersBottomToTop, compCanvas);
+        releaseCanvas(compCanvas);
+        if (onProgress) onProgress(100, 'Hotovo!');
+        triggerBlobDownload(psdBlob, `strbina-${fnameBase}-B1-${exportDpi}dpi-${simW}x${simH}.psd`);
+        return { outW: simW, outH: simH, dpi: exportDpi, layerCount: psdLayersBottomToTop.length };
+      }
+    } catch (err) {
+      releaseCanvas(compCanvas);
       throw err;
     }
   }

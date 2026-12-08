@@ -8,14 +8,14 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="./styles/tokens.css" />
-  <link rel="stylesheet" href="./styles/layout.css?v=2.12" />
+  <link rel="stylesheet" href="./styles/layout.css?v=2.13" />
 </head>
 <body>
   <div class="app-shell">
     <aside class="sidebar" id="sidebar">
       <div class="sidebar-header">
         <div class="brand">
-          <div class="brand-title"><span class="brand-dot"></span>ŠTRBINA // GPX <span style="color:var(--accent)">v2.12</span></div>
+          <div class="brand-title"><span class="brand-dot"></span>ŠTRBINA // GPX <span style="color:var(--accent)">v2.13</span></div>
           <div class="brand-sub">Modulárne generatívne štúdio (ISO B1)</div>
         </div>
         <span class="badge" id="fullTrackLen">0.00 km</span>
@@ -195,7 +195,12 @@
               </select>
             </div>
             <div class="mono-small" id="exportInfoText" style="margin-bottom: 10px; line-height: 1.45;">Výstup: 4175 × 5906 px</div>
-            <button class="primary" id="btnExportSidebar" style="width: 100%;">↓ Exportovať PNG vo vysokom rozlíšení</button>
+            <button class="primary" id="btnExportSidebar" style="width: 100%;">↓ Exportovať zlúčené PNG</button>
+            <div class="grid-2" style="margin-top: 7px;">
+              <button id="btnExportZipSidebar" title="Všetky viditeľné vrstvy bez prelínania ako očíslované PNG od najvrchnejšej (01) v jednom ZIP">↓ ZIP (PNG vrstvy)</button>
+              <button id="btnExportPsdSidebar" title="Natívny Adobe Photoshop .PSD dokument so všetkými vrstvami, krytím a prelínaním">↓ PSD (vrstvy)</button>
+            </div>
+            <div class="mono-small" style="margin-top: 6px; line-height: 1.4;">ZIP: čisté PNG bez prelínania očíslované zhora nadol (01→NN). PSD: vrstvy vrátane krytia, blend módov a B1 DPI.</div>
             <label class="check-row" style="margin-top: 10px;"><input type="checkbox" id="showReticle" checked />Zobraziť živú líniu štrbiny (len v náhľade)</label>
           </div>
 
@@ -218,6 +223,8 @@
           <button class="primary" id="btnPlayPause" title="Medzerník (Space)">▶ Spustiť</button>
           <button id="btnInstant" title="Okamžite vyrenderovať celý prechod">⚡ Celý render</button>
           <button id="btnReset" title="Reštartovať plátno">↺ Reštart</button>
+          <button id="btnUndo" title="Krok späť (Cmd/Ctrl + Z)" disabled>↶</button>
+          <button id="btnRedo" title="Krok vpred (Cmd/Ctrl + Shift + Z)" disabled>↷</button>
           <label class="live-pill on" id="liveSliceLabel" title="Pri zmene posuvníkov okamžite vyrenderuje krátky kúsok GPX trasy">
             <input type="checkbox" id="liveSliceToggle" checked />Živý kúsok
           </label>
@@ -270,6 +277,6 @@
   </div>
 
   <div class="toast" id="toast"></div>
-  <script type="module" src="./main.js?v=2.12"></script>
+  <script type="module" src="./main.js?v=2.13"></script>
 </body>
 </html>

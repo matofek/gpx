@@ -15,7 +15,7 @@
  *      rýchlosti (km/h) alebo výšky (m) s 2D ochranou proti prekryvu v zákrutách.
  * ========================================================================== */
 
-import { clamp, lerp, catmullRom, wrapAngleDiff, hash2D } from '../../core/utils.js?v=2.12';
+import { clamp, lerp, catmullRom, wrapAngleDiff, hash2D } from '../../core/utils.js?v=2.13';
 
 export function getDefaultVectorParams() {
   return {
@@ -48,7 +48,10 @@ export function getDefaultVectorParams() {
     vernierLabelOffset: 4.5,       // 1.5..22 ref px (odstup od konca rysky)
     vernierLabelOrient: 'upright', // 'upright' | 'along-tick' | 'tangent'
     vernierLabelMinGap: 26,        // 0..80 ref px (ochrana proti prekryvu kót v zákrutách)
-    vernierLabelUnits: true        // zobrazovať jednotky (km, km/h, m)
+    vernierLabelUnits: true,       // zobrazovať jednotky (km, km/h, m)
+    vernierFontFamily: '',         // prázdne = JetBrains Mono; inak registrovaná FontFace rodina
+    vernierFontName: '',           // názov nahraného súboru fontu (.ttf / .otf / .woff2)
+    vernierFontDataUrl: ''         // DataURL fontu pre JSON v4 zálohy a B1 export
   };
 }
 
@@ -392,7 +395,10 @@ function drawVernierTimeScale(ctx, points, p, unit, baseAlpha, strokeCol) {
   // 2. Vykreslenie mikroskopických typografických kót (JetBrains Mono) s 2D ochranou proti kolízii
   if (showLabels && labelCandidates.length > 0) {
     ctx.globalAlpha = clamp(baseAlpha * vOpacity * 1.18, 0, 1);
-    ctx.font = `500 ${labelFontPx.toFixed(1)}px "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace`;
+    const fontStack = p.vernierFontFamily
+      ? `"${p.vernierFontFamily}", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace`
+      : `"JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace`;
+    ctx.font = `500 ${labelFontPx.toFixed(1)}px ${fontStack}`;
     ctx.textBaseline = 'middle';
     if ('letterSpacing' in ctx) {
       ctx.letterSpacing = `${(0.04 * labelFontPx).toFixed(2)}px`;

@@ -2,35 +2,37 @@
  * ŠTRBINA // GPX v2 — Hlavný modul aplikácie (Zero-Build ES Moduly)
  * ========================================================================== */
 
-import { ASPECTS, DEFAULT_PALETTES, clamp, lerp, rgbToHex, debounce, slugify } from './core/utils.js?v=2.12';
+import { ASPECTS, DEFAULT_PALETTES, clamp, lerp, rgbToHex, debounce, slugify } from './core/utils.js?v=2.13';
 import { bus, EVENTS } from './core/events.js';
 import { registry } from './core/registry.js';
 import { saveStoredTracks, loadStoredTracks, clearStoredTracks, savePrefs, loadPrefs } from './core/persistence.js';
-import { gpxStore, parseGpxXml, buildFullTrack } from './core/gpx-store.js?v=2.12';
-import { layerStack, BLEND_MODES, LAYER_TYPE_META } from './core/layer-stack.js?v=2.12';
-import { stepSlitSimulation, updateBladeEdgeMask } from './core/slit-engine.js?v=2.12';
+import { gpxStore, parseGpxXml, buildFullTrack } from './core/gpx-store.js?v=2.13';
+import { layerStack, BLEND_MODES, LAYER_TYPE_META } from './core/layer-stack.js?v=2.13';
+import { stepSlitSimulation, updateBladeEdgeMask } from './core/slit-engine.js?v=2.13';
 import { getScannerMaxCursor } from './core/slit-geometry.js';
-import { Compositor, getExportDimensions } from './core/compositor.js?v=2.12';
+import { Compositor, getExportDimensions } from './core/compositor.js?v=2.13';
 import { buildSchemaControls } from './core/ui-builder.js';
 
 import { register as regImpasto } from './modules/brushes/impasto.js';
 import { register as regStretch } from './modules/brushes/stretch.js';
-import { register as regToner } from './modules/brushes/toner.js?v=2.12';
+import { register as regToner } from './modules/brushes/toner.js?v=2.13';
 import { register as regMagnet } from './modules/brushes/magnet.js';
 import { register as regWetInk } from './modules/brushes/wet-ink.js';
-import { register as regIves } from './modules/brushes/ives-fragment.js?v=2.12';
-import { register as regRadialToner } from './modules/brushes/radial-toner.js?v=2.12';
-import { register as regAngledLinear } from './modules/scanners/angled-linear.js?v=2.12';
+import { register as regIves } from './modules/brushes/ives-fragment.js?v=2.13';
+import { register as regRadialToner } from './modules/brushes/radial-toner.js?v=2.13';
+import { register as regAngledLinear } from './modules/scanners/angled-linear.js?v=2.13';
 import { register as regNormalArc } from './modules/scanners/normal-arc.js';
-import { register as regTerrain, terrainLayerPlugin } from './modules/layers/terrain-layer.js?v=2.12';
-import { register as regBleed, bleedLayerPlugin } from './modules/layers/bleed-layer.js?v=2.12';
-import { register as regPowder, powderLayerPlugin } from './modules/layers/powder-layer.js?v=2.12';
-import { register as regShapes, getDefaultShapesParams } from './modules/layers/shapes-layer.js?v=2.12';
-import { getDefaultVectorParams } from './modules/layers/vector-renderer.js?v=2.12';
+import { register as regTerrain, terrainLayerPlugin } from './modules/layers/terrain-layer.js?v=2.13';
+import { register as regBleed, bleedLayerPlugin } from './modules/layers/bleed-layer.js?v=2.13';
+import { register as regPowder, powderLayerPlugin } from './modules/layers/powder-layer.js?v=2.13';
+import { register as regShapes, getDefaultShapesParams } from './modules/layers/shapes-layer.js?v=2.13';
+import { getDefaultVectorParams } from './modules/layers/vector-renderer.js?v=2.13';
+import { HistoryManager } from './core/history.js?v=2.13';
+import { loadCustomFontFile, ensureLayerFontsLoaded } from './core/font-manager.js?v=2.13';
 import {
   register as regGaze, getDefaultGazeParams, computeGazeAngleDeg,
   resolveGazeTarget, canvasPointToTargetOffset
-} from './modules/layers/gaze-layer.js?v=2.12';
+} from './modules/layers/gaze-layer.js?v=2.13';
 
 regImpasto(registry); regStretch(registry); regToner(registry);
 regMagnet(registry); regWetInk(registry);
@@ -73,9 +75,9 @@ const el = {
   layerCountBadge: $('layerCountBadge'), layerList: $('layerList'), addLayerTypeSelect: $('addLayerTypeSelect'),
   btnAddLayer: $('btnAddLayer'), layerInspector: $('layerInspector'),
   aspectSelect: $('aspectSelect'), exportPresetSelect: $('exportPresetSelect'), exportInfoText: $('exportInfoText'),
-  btnExportSidebar: $('btnExportSidebar'), showReticle: $('showReticle'),
+  btnExportSidebar: $('btnExportSidebar'), btnExportZipSidebar: $('btnExportZipSidebar'), btnExportPsdSidebar: $('btnExportPsdSidebar'), showReticle: $('showReticle'),
   btnSaveJsonSide: $('btnSaveJsonSide'), btnLoadJsonSide: $('btnLoadJsonSide'),
-  btnToggleSidebar: $('btnToggleSidebar'), btnPlayPause: $('btnPlayPause'), btnInstant: $('btnInstant'), btnReset: $('btnReset'),
+  btnToggleSidebar: $('btnToggleSidebar'), btnPlayPause: $('btnPlayPause'), btnInstant: $('btnInstant'), btnReset: $('btnReset'), btnUndo: $('btnUndo'), btnRedo: $('btnRedo'),
   liveSliceLabel: $('liveSliceLabel'), liveSliceToggle: $('liveSliceToggle'),
   scrubberSlider: $('scrubberSlider'), scrubberPct: $('scrubberPct'),
   btnSaveJson: $('btnSaveJson'), btnLoadJson: $('btnLoadJson'), jsonFileInput: $('jsonFileInput'), btnExportTop: $('btnExportTop'),
@@ -89,6 +91,135 @@ const el = {
 const displayCtx = el.displayCanvas.getContext('2d', { willReadFrequently: false });
 const cropCtx = el.cropCanvas.getContext('2d');
 const compositor = new Compositor(gpxStore, layerStack);
+
+const history = new HistoryManager(40);
+
+function captureHistorySnapshot() {
+  for (const lyr of layerStack.getAll()) {
+    if (lyr.type === 'slit') hydrateSlitParams(lyr);
+  }
+  return {
+    aspect: app.aspect,
+    showReticle: compositor.showReticle,
+    activeTrackId: gpxStore.activeTrackId,
+    trackStates: gpxStore.tracks.map(t => ({
+      id: t.id,
+      cropStartM: t.cropStartM,
+      cropEndM: t.cropEndM,
+      curveSmooth: t.curveSmooth
+    })),
+    transform: { ...gpxStore.transform },
+    layerStack: layerStack.serialize()
+  };
+}
+
+function updateHistoryButtons() {
+  const st = history.getStats();
+  if (el.btnUndo) {
+    el.btnUndo.disabled = !st.canUndo;
+    el.btnUndo.title = st.canUndo ? `Krok späť (Cmd/Ctrl + Z) · ${st.index}/${st.total - 1}` : 'Krok späť (žiadne kroky)';
+  }
+  if (el.btnRedo) {
+    el.btnRedo.disabled = !st.canRedo;
+    el.btnRedo.title = st.canRedo ? 'Krok vpred (Cmd/Ctrl + Shift + Z)' : 'Krok vpred (žiadne kroky)';
+  }
+}
+
+function commitHistory(label = '') {
+  if (history.isRestoring || app.isExporting) return;
+  history.push(captureHistorySnapshot(), label);
+  updateHistoryButtons();
+}
+
+const commitHistoryDebounced = debounce(() => commitHistory('Úprava'), 360);
+
+async function applyHistorySnapshot(snap, directionLabel) {
+  if (!snap) return;
+  history.isRestoring = true;
+  app.isPlaying = false;
+  updatePlayButton();
+  if (app.isPickingGazeTarget) setGazePickMode(false);
+
+  try {
+    const prevAspect = app.aspect;
+    const prevTfSig = JSON.stringify(gpxStore.transform);
+    const prevTracksSig = JSON.stringify(gpxStore.tracks.map(t => [t.id, t.cropStartM, t.cropEndM, t.curveSmooth]));
+    const prevLayersById = new Map(layerStack.getAll().map(l => [l.id, JSON.stringify(l.params)]));
+
+    app.aspect = snap.aspect || app.aspect;
+    compositor.showReticle = snap.showReticle !== false;
+    el.aspectSelect.value = app.aspect;
+    el.showReticle.checked = compositor.showReticle;
+
+    if (Array.isArray(snap.trackStates)) {
+      for (const ts of snap.trackStates) {
+        const t = gpxStore.getById(ts.id);
+        if (t) {
+          t.cropStartM = ts.cropStartM ?? t.cropStartM;
+          t.cropEndM = ts.cropEndM ?? t.cropEndM;
+          t.curveSmooth = ts.curveSmooth ?? t.curveSmooth;
+          gpxStore.updateCrop(t.id, t.cropStartM, t.cropEndM, false);
+          gpxStore.updateCurveSmooth(t.id, t.curveSmooth, false);
+        }
+      }
+    }
+    if (snap.activeTrackId && gpxStore.getById(snap.activeTrackId)) {
+      gpxStore.activeTrackId = snap.activeTrackId;
+    }
+    if (snap.transform) {
+      gpxStore.updateTransform(snap.transform, false);
+    }
+
+    layerStack.deserialize(snap.layerStack, false);
+    for (const lyr of layerStack.getAll()) {
+      if (lyr.type === 'slit') hydrateSlitParams(lyr);
+    }
+    await ensureLayerFontsLoaded(layerStack.getAll());
+
+    syncTrackUi();
+    syncTransformUi();
+    renderLayerListUI();
+    renderLayerInspector();
+    updateExportInfoUI();
+
+    const newTfSig = JSON.stringify(gpxStore.transform);
+    const newTracksSig = JSON.stringify(gpxStore.tracks.map(t => [t.id, t.cropStartM, t.cropEndM, t.curveSmooth]));
+    const geoChanged = (prevAspect !== app.aspect) || (prevTfSig !== newTfSig) || (prevTracksSig !== newTracksSig);
+
+    if (geoChanged) {
+      await rebuildAllLayers({ runSliceIfEnabled: true });
+    } else {
+      for (const lyr of layerStack.getAll()) {
+        const prevSig = prevLayersById.get(lyr.id);
+        const curSig = JSON.stringify(lyr.params);
+        if (prevSig !== curSig) {
+          compositor.invalidateLayer(lyr.id);
+          if (lyr.type === 'slit') {
+            await rebuildSlitLayer(lyr.id, { runSliceIfEnabled: true });
+          }
+        }
+      }
+      await refreshDisplayPreservingSlits({ refreshLiveSliceIfUncommitted: false });
+    }
+    showToast(directionLabel);
+  } finally {
+    history.isRestoring = false;
+    updateHistoryButtons();
+  }
+}
+
+async function performUndo() {
+  if (app.isExporting || app.isInstantRendering || !history.canUndo()) return;
+  const snap = history.undo();
+  await applyHistorySnapshot(snap, '↶ Krok späť');
+}
+
+async function performRedo() {
+  if (app.isExporting || app.isInstantRendering || !history.canRedo()) return;
+  const snap = history.redo();
+  await applyHistorySnapshot(snap, '↷ Krok vpred');
+}
+
 
 let toastTimer = null;
 function showToast(msg) {
@@ -1787,6 +1918,17 @@ function renderVectorInspector(layer) {
             <input type="range" id="vecVerLabelGap" min="0" max="80" step="2" value="${p.vernierLabelMinGap}" />
           </div>
           <label class="check-row"><input type="checkbox" id="vecVerLabelUnits" ${p.vernierLabelUnits !== false ? 'checked' : ''} />Zobraziť jednotky (km, km/h, m)</label>
+          <div class="control-group control-divider">
+            <div class="control-row" style="margin-bottom:5px;">
+              <label class="control-label">Font kót noniusu</label>
+              <span class="mono-small" id="vecVerFontName" style="max-width:140px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHtml(p.vernierFontName || 'JetBrains Mono')}</span>
+            </div>
+            <div style="display:flex; gap:6px;">
+              <button type="button" id="btnUploadVernierFont" class="sm" style="flex:1;">↑ Nahrať vlastný font (.ttf / .otf / .woff2)</button>
+              <button type="button" id="btnClearVernierFont" class="sm danger ${p.vernierFontDataUrl ? '' : 'hidden'}" title="Vrátiť JetBrains Mono">✕</button>
+              <input type="file" id="vecVerFontInput" accept=".ttf,.otf,.woff,.woff2,font/ttf,font/otf,font/woff,font/woff2" class="hidden" />
+            </div>
+          </div>
         </div>
       </div>
     </div>
@@ -1816,6 +1958,40 @@ function renderVectorInspector(layer) {
   secV.querySelector('#vecVerLabelOff').addEventListener('input', (e) => { p.vernierLabelOffset = +e.target.value; secV.querySelector('#vecVerLabelOffVal').textContent = `${p.vernierLabelOffset} px`; redraw(); });
   secV.querySelector('#vecVerLabelGap').addEventListener('input', (e) => { p.vernierLabelMinGap = +e.target.value; secV.querySelector('#vecVerLabelGapVal').textContent = `${p.vernierLabelMinGap} px`; redraw(); });
   secV.querySelector('#vecVerLabelUnits').addEventListener('change', (e) => { p.vernierLabelUnits = e.target.checked; redraw(); });
+
+  const fontInput = secV.querySelector('#vecVerFontInput');
+  const btnUploadFont = secV.querySelector('#btnUploadVernierFont');
+  const btnClearFont = secV.querySelector('#btnClearVernierFont');
+  const fontNameEl = secV.querySelector('#vecVerFontName');
+
+  btnUploadFont.addEventListener('click', () => { fontInput.value = ''; fontInput.click(); });
+  fontInput.addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const loaded = await loadCustomFontFile(file);
+      p.vernierFontFamily = loaded.family;
+      p.vernierFontName = loaded.name;
+      p.vernierFontDataUrl = loaded.dataUrl;
+      fontNameEl.textContent = loaded.name;
+      btnClearFont.classList.remove('hidden');
+      redraw();
+      commitHistory('Vlastný font noniusu');
+      showToast(`Nahraný font pre nonius: ${loaded.name}`);
+    } catch (err) {
+      showToast(err?.message || 'Nepodarilo sa načítať font.');
+    }
+  });
+  btnClearFont.addEventListener('click', () => {
+    p.vernierFontFamily = '';
+    p.vernierFontName = '';
+    p.vernierFontDataUrl = '';
+    fontNameEl.textContent = 'JetBrains Mono';
+    btnClearFont.classList.add('hidden');
+    redraw();
+    commitHistory('Reset fontu noniusu');
+    showToast('Obnovený predvolený font JetBrains Mono.');
+  });
 }
 
 function renderFooterInspector(layer) {
@@ -1855,6 +2031,30 @@ async function runExportPng() {
     showToast(`Exportované PNG (${dim.outW}×${dim.outH} px).`);
   } catch (err) {
     showToast(err?.message === 'CANCELLED' ? 'Export B1 bol zrušený.' : `Chyba exportu: ${err?.message || 'skúste nižšie DPI'}`);
+  } finally {
+    app.isExporting = false; el.renderOverlay.classList.add('hidden'); el.btnCancelRender.classList.add('hidden'); updateHud();
+  }
+}
+
+async function runExportLayered(mode = 'zip') {
+  if (app.isExporting) return;
+  app.isPlaying = false; updatePlayButton(); app.isExporting = true; app.cancelExportFlag = false;
+  el.renderOverlay.classList.remove('hidden'); el.btnCancelRender.classList.remove('hidden');
+  el.renderStatusText.textContent = mode === 'psd' ? 'Pripravujem natívne PSD s vrstvami...' : 'Pripravujem ZIP s PNG vrstvami...';
+  el.renderBarFill.style.width = '3%';
+  updateHud();
+  try {
+    const res = await compositor.exportLayered(app.aspect, app.exportPreset, mode, {
+      onProgress: (pct, text) => {
+        el.renderBarFill.style.width = `${clamp(pct, 0, 100)}%`;
+        el.renderStatusText.textContent = text || `Exportujem ${mode.toUpperCase()} · ${pct}%`;
+      },
+      isCancelled: () => app.cancelExportFlag
+    });
+    const label = mode === 'psd' ? 'PSD' : 'ZIP';
+    showToast(`Exportované ${label}: ${res.layerCount} vrstiev (${res.outW}×${res.outH} px · ${res.dpi} DPI).`);
+  } catch (err) {
+    showToast(err?.message === 'CANCELLED' ? `Export ${mode.toUpperCase()} bol zrušený.` : `Chyba ${mode.toUpperCase()} exportu: ${err?.message || 'skúste nižšie DPI'}`);
   } finally {
     app.isExporting = false; el.renderOverlay.classList.add('hidden'); el.btnCancelRender.classList.add('hidden'); updateHud();
   }
@@ -1996,6 +2196,7 @@ function handleJsonLoad(file) {
       el.liveSliceToggle.checked = app.liveSlice;
       el.liveSliceLabel.classList.toggle('on', app.liveSlice);
 
+      await ensureLayerFontsLoaded(layerStack.getAll());
       await persistTracksToIndexedDb();
       syncTrackUi();
       syncTransformUi();
@@ -2041,6 +2242,7 @@ function handleJsonLoad(file) {
       compositor.composeToDisplay(displayCtx, true);
       renderLayerListUI();
       syncHudFromActiveSlit();
+      history.clear(); commitHistory('Načítaný JSON');
       showToast(`Projekt obnovený (v${data.version || 3}) · ${layerStack.getAll().length} vrstiev.`);
     } catch (err) {
       app.isInstantRendering = false;
@@ -2165,7 +2367,9 @@ function bindEvents() {
     if (btn.dataset.tab === 'gpx') drawCropProfile();
   });
 
-  bus.on(EVENTS.LAYERS_CHANGED, () => { renderLayerListUI(); renderLayerInspector(); });
+  bus.on(EVENTS.LAYERS_CHANGED, () => { renderLayerListUI(); renderLayerInspector(); commitHistoryDebounced(); });
+  el.layerInspector.addEventListener('change', () => commitHistoryDebounced());
+  el.layerInspector.addEventListener('click', (e) => { if (e.target.closest('button')) commitHistoryDebounced(); });
   bus.on(EVENTS.LAYER_SELECTED, () => { if (app.isPickingGazeTarget) setGazePickMode(false); renderLayerListUI(); renderLayerInspector(); });
 
   el.btnAddLayer.addEventListener('click', async () => {
@@ -2215,7 +2419,7 @@ function bindEvents() {
   const applyCrop = (startM, endM, commit) => {
     const trk = gpxStore.getActive(); if (!trk) return;
     gpxStore.updateCrop(trk.id, startM, endM, commit); syncTrackUi();
-    if (commit) { persistTracksToIndexedDb(); rebuildAllLayers({ runSliceIfEnabled: true }); }
+    if (commit) { persistTracksToIndexedDb(); rebuildAllLayers({ runSliceIfEnabled: true }); commitHistory('Orez GPX'); }
   };
   el.cropStartSlider.addEventListener('input', (e) => { const t = gpxStore.getActive(); if (t) applyCrop(+e.target.value, Math.max(+e.target.value + 10, t.cropEndM), false); });
   el.cropStartSlider.addEventListener('change', () => { persistTracksToIndexedDb(); rebuildAllLayers({ runSliceIfEnabled: true }); });
@@ -2256,7 +2460,7 @@ function bindEvents() {
 
   const applyRot = (deg, commit) => {
     gpxStore.updateTransform({ rotationDeg: ((Math.round(deg) % 360) + 360) % 360 }, commit); syncTransformUi();
-    if (commit) rebuildAllLayers({ runSliceIfEnabled: true }); else debouncedRebuildAll();
+    if (commit) { rebuildAllLayers({ runSliceIfEnabled: true }); commitHistory('Transformácia'); } else debouncedRebuildAll();
   };
   el.rotSlider.addEventListener('input', (e) => applyRot(+e.target.value, false));
   el.rotSlider.addEventListener('change', (e) => applyRot(+e.target.value, true));
@@ -2265,7 +2469,7 @@ function bindEvents() {
 
   const applyTf = (patch, commit) => {
     gpxStore.updateTransform(patch, commit); syncTransformUi();
-    if (commit) rebuildAllLayers({ runSliceIfEnabled: true }); else debouncedRebuildAll();
+    if (commit) { rebuildAllLayers({ runSliceIfEnabled: true }); commitHistory('Transformácia'); } else debouncedRebuildAll();
   };
   el.trackZoomSlider.addEventListener('input', (e) => applyTf({ trackZoom: clamp(Math.round(+e.target.value), 25, 400) }, false));
   el.trackZoomSlider.addEventListener('change', (e) => applyTf({ trackZoom: clamp(Math.round(+e.target.value), 25, 400) }, true));
@@ -2277,7 +2481,7 @@ function bindEvents() {
   el.trackOffsetYSlider.addEventListener('change', () => rebuildAllLayers({ runSliceIfEnabled: true }));
   el.btnResetTrackTransform.addEventListener('click', () => applyTf({ trackZoom: 100, trackOffsetX: 0, trackOffsetY: 0 }, true));
 
-  el.aspectSelect.addEventListener('change', (e) => { app.aspect = e.target.value; updateExportInfoUI(); rebuildAllLayers({ runSliceIfEnabled: true }); });
+  el.aspectSelect.addEventListener('change', (e) => { app.aspect = e.target.value; updateExportInfoUI(); rebuildAllLayers({ runSliceIfEnabled: true }); commitHistory('Formát'); });
   el.exportPresetSelect.addEventListener('change', (e) => { app.exportPreset = e.target.value; updateExportInfoUI(); });
   el.showReticle.addEventListener('change', (e) => { compositor.showReticle = e.target.checked; compositor.composeToDisplay(displayCtx, true); });
 
@@ -2329,6 +2533,10 @@ function bindEvents() {
   el.btnLoadJson.addEventListener('click', openJson); el.btnLoadJsonSide.addEventListener('click', openJson);
   el.jsonFileInput.addEventListener('change', (e) => handleJsonLoad(e.target.files[0]));
   el.btnExportTop.addEventListener('click', runExportPng); el.btnExportSidebar.addEventListener('click', runExportPng);
+  if (el.btnExportZipSidebar) el.btnExportZipSidebar.addEventListener('click', () => runExportLayered('zip'));
+  if (el.btnExportPsdSidebar) el.btnExportPsdSidebar.addEventListener('click', () => runExportLayered('psd'));
+  if (el.btnUndo) el.btnUndo.addEventListener('click', performUndo);
+  if (el.btnRedo) el.btnRedo.addEventListener('click', performRedo);
   el.btnCancelRender.addEventListener('click', () => { app.cancelExportFlag = true; });
 
   el.canvasStage.addEventListener('wheel', (e) => { e.preventDefault(); setViewZoom(app.viewZoom * (e.deltaY < 0 ? 1.14 : (1 / 1.14)), e.clientX, e.clientY); }, { passive: false });
@@ -2420,6 +2628,12 @@ function bindEvents() {
   el.btnZoomReset.addEventListener('click', resetViewZoom); el.btnZoomFit.addEventListener('click', resetViewZoom);
 
   window.addEventListener('keydown', (e) => {
+    const isTextEdit = e.target && (e.target.tagName === 'TEXTAREA' || (e.target.tagName === 'INPUT' && ['text', 'number', 'search'].includes(e.target.type)));
+    if ((e.metaKey || e.ctrlKey) && !e.altKey && !isTextEdit) {
+      const k = e.key.toLowerCase();
+      if (k === 'z' && !e.shiftKey) { e.preventDefault(); performUndo(); return; }
+      if ((k === 'z' && e.shiftKey) || k === 'y') { e.preventDefault(); performRedo(); return; }
+    }
     if (['INPUT', 'SELECT', 'TEXTAREA'].includes(e.target.tagName)) return;
     if (e.key === 'Escape' && app.isPickingGazeTarget) { setGazePickMode(false); return; }
     if (e.code === 'Space') { e.preventDefault(); el.btnPlayPause.click(); }
@@ -2443,6 +2657,7 @@ async function init() {
   layerStack.initDefaultStack(gpxStore.getActive()?.id || null);
   syncTrackUi(); syncTransformUi(); renderLayerListUI(); renderLayerInspector(); updateExportInfoUI(); applyCanvasTransform();
   await rebuildAllLayers({ runSliceIfEnabled: true });
+  history.clear(); commitHistory('Počiatočný stav');
   requestAnimationFrame(animate);
 }
 
