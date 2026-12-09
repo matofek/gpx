@@ -12,11 +12,11 @@ import {
 import { registry } from './registry.js';
 import { createSlitSimulation, stepSlitSimulation } from './slit-engine.js?v=2.13';
 import { getScannerMaxCursor } from './slit-geometry.js';
-import { renderTerrainLayerToCanvas } from '../modules/layers/terrain-layer.js?v=2.13';
+import { renderTerrainLayerToCanvas } from '../modules/layers/terrain-layer.js?v=2.14.2';
 import { renderBleedLayerToCanvas } from '../modules/layers/bleed-layer.js?v=2.13';
 import { renderPowderLayerToCanvas, renderPowderLayerAsync } from '../modules/layers/powder-layer.js?v=2.13';
 import { renderShapesLayerToCanvas, renderShapesLayerAsync } from '../modules/layers/shapes-layer.js?v=2.13';
-import { renderOpticLayerToCanvas, renderOpticLayerAsync, drawOpticReticle } from '../modules/layers/optic-layer.js?v=2.14';
+import { renderOpticLayerToCanvas, renderOpticLayerAsync, drawOpticReticle, computeOpticSourceBounds } from '../modules/layers/optic-layer.js?v=2.14.2';
 import { renderVectorLayerToCtx } from '../modules/layers/vector-renderer.js?v=2.13';
 import { buildZipBlob, encodeCanvasToPsdLayer, buildPsdBlob, triggerBlobDownload } from './layered-export.js?v=2.13';
 import {
@@ -54,20 +54,38 @@ export function resolveSlitPalette(params) {
   return DEFAULT_PALETTES[palKey] || DEFAULT_PALETTES.swiss;
 }
 
-export function drawPaperLayer(ctx, W, H, layer) {
+export function drawPaperLayer(ctx, W, H, layer, offsetX = 0, offsetY = 0) {
   const colorRgb = hexToRgb(layer?.params?.color || '#f3efe6');
   const amp = (clamp(layer?.params?.paperGrain ?? 55, 0, 100) / 100) * 13;
   const imgData = ctx.createImageData(W, H);
   const data = imgData.data;
-  const size = W * H;
   const r0 = colorRgb[0], g0 = colorRgb[1], b0 = colorRgb[2];
-  for (let i = 0; i < size; i++) {
-    const n = amp > 0.05 ? fastNoise(i) * amp : 0;
-    const j = i * 4;
-    data[j]     = clamp(r0 + n, 0, 255);
-    data[j + 1] = clamp(g0 + n, 0, 255);
-    data[j + 2] = clamp(b0 + n, 0, 255);
-    data[j + 3] = 255;
+  const hasOffset = (offsetX !== 0 || offsetY !== 0);
+  if (!hasOffset) {
+    const size = W * H;
+    for (let i = 0; i < size; i++) {
+      const n = amp > 0.05 ? fastNoise(i) * amp : 0;
+      const j = i * 4;
+      data[j]     = clamp(r0 + n, 0, 255);
+      data[j + 1] = clamp(g0 + n, 0, 255);
+      data[j + 2] = clamp(b0 + n, 0, 255);
+      data[j + 3] = 255;
+    }
+  } else {
+    for (let y = 0; y < H; y++) {
+      const wy = y + offsetY;
+      const rowOff = y * W;
+      for (let x = 0; x < W; x++) {
+        const wx = x + offsetX;
+        const seed = (Math.imul(wx, 374761393) ^ Math.imul(wy, 668265263)) | 0;
+        const n = amp > 0.05 ? fastNoise(seed) * amp : 0;
+        const j = (rowOff + x) * 4;
+        data[j]     = clamp(r0 + n, 0, 255);
+        data[j + 1] = clamp(g0 + n, 0, 255);
+        data[j + 2] = clamp(b0 + n, 0, 255);
+        data[j + 3] = 255;
+      }
+    }
   }
   ctx.putImageData(imgData, 0, 0);
 }
@@ -398,6 +416,9 @@ export class Compositor {
     this.shapesCache = new Map();
     this.lastShapesMeta = null;
     this.opticCache = new Map();
+    this.opticOverscanCache = new Map();
+    this.opticOverscanPending = new Map();
+    this.onOpticOverscanReady = null;
     this.lastTerrainSolar = null;
     this.showReticle = true;
     this.isPickingGazeTarget = false;
@@ -437,6 +458,9 @@ export class Compositor {
     this.powderCache.clear();
     this.shapesCache.clear();
     this.opticCache.clear();
+    for (const ov of this.opticOverscanCache.values()) releaseCanvas(ov.canvas);
+    this.opticOverscanCache.clear();
+    this.opticOverscanPending.clear();
   }
 
   /** Vymaže cache jednej konkrétnej vrstvy (ostatné vrstvy zostanú nedotknuté) */
@@ -449,6 +473,7 @@ export class Compositor {
     this.powderCache.delete(layerId);
     this.shapesCache.delete(layerId);
     this.opticCache.delete(layerId);
+    const ovDel = this.opticOverscanCache.get(layerId); if (ovDel) { releaseCanvas(ovDel.canvas); this.opticOverscanCache.delete(layerId); }
   }
 
   /** Odstráni záznamy vrstiev, ktoré už v zásobníku neexistujú */
@@ -462,6 +487,7 @@ export class Compositor {
     for (const id of this.powderCache.keys()) if (!valid.has(id)) this.powderCache.delete(id);
     for (const id of this.shapesCache.keys()) if (!valid.has(id)) this.shapesCache.delete(id);
     for (const id of this.opticCache.keys()) if (!valid.has(id)) this.opticCache.delete(id);
+    for (const [id, ov] of this.opticOverscanCache.entries()) if (!valid.has(id)) { releaseCanvas(ov.canvas); this.opticOverscanCache.delete(id); }
   }
 
   /** Vráti uložený stav renderu (progress) všetkých vrstiev Štrbina pre JSON zálohu v4 */
@@ -975,6 +1001,193 @@ export class Compositor {
     }
   }
 
+
+  /**
+   * Procedurálne doráta generované vrstvy (GPS Reliéf + dithering + vrstevnice, Prach DEM,
+   * Papier & zrno, Rozpitie, Tvary, Vektor aj orezané okraje fotiek) MIMO rozmerov plátna,
+   * aby magnetické pritiahnutie Optického kužeľa neťahalo prázdny okraj.
+   */
+  async _buildOpticOverscanUnderlay(opticLayerIndex, baseCanvas, baseW, baseH, scaleF, srcBounds, isExport = false) {
+    const maxPad = Math.round(Math.max(baseW, baseH) * (isExport ? 0.52 : 0.60));
+    const quant = isExport ? 16 : 160;
+    const roundPad = (v) => v <= 2 ? 0 : Math.min(maxPad, Math.ceil(v / quant) * quant);
+
+    const padL = roundPad(srcBounds.padLeft);
+    const padT = roundPad(srcBounds.padTop);
+    const padR = roundPad(srcBounds.padRight);
+    const padB = roundPad(srcBounds.padBottom);
+
+    if (padL === 0 && padT === 0 && padR === 0 && padB === 0) return null;
+
+    const ox = -padL;
+    const oy = -padT;
+    const extW = baseW + padL + padR;
+    const extH = baseH + padT + padB;
+
+    const extCanvas = document.createElement('canvas');
+    extCanvas.width = extW;
+    extCanvas.height = extH;
+    const extCtx = extCanvas.getContext('2d', { willReadFrequently: true });
+
+    const layers = this.layerStack.getAll();
+    const showFooter = this.hasFooterMargin();
+    const darkBg = this.isDarkPaper();
+
+    const makeExtendedGeo = (geo) => {
+      if (!geo || !geo.canvasToLatLon) return null;
+      const toLatLon = (ex, ey) => geo.canvasToLatLon(ex + ox, ey + oy);
+      const corners = [toLatLon(0, 0), toLatLon(extW, 0), toLatLon(0, extH), toLatLon(extW, extH)];
+      return {
+        W: extW,
+        H: extH,
+        metersPerPx: geo.metersPerPx,
+        rotationDeg: geo.rotationDeg,
+        origin: geo.origin,
+        bounds: {
+          minLat: Math.min(...corners.map(c => c.lat)),
+          maxLat: Math.max(...corners.map(c => c.lat)),
+          minLon: Math.min(...corners.map(c => c.lon)),
+          maxLon: Math.max(...corners.map(c => c.lon))
+        },
+        canvasToLatLon: toLatLon
+      };
+    };
+
+    const shiftPoints = (pts) => pts ? pts.map(pt => ({ ...pt, cx: pt.cx - ox, cy: pt.cy - oy })) : pts;
+
+    // 1. Vykreslíme všetky procedurálne (aj orezané fotografické) vrstvy pod Optickým kužeľom na rozšírené plátno
+    for (let i = 0; i < opticLayerIndex; i++) {
+      const l = layers[i];
+      if (!l || !l.visible) continue;
+      const op = clamp((l.opacity ?? 100) / 100, 0, 1);
+      const blend = l.blendMode || 'source-over';
+
+      if (l.type === 'paper') {
+        const tmp = document.createElement('canvas');
+        tmp.width = extW; tmp.height = extH;
+        drawPaperLayer(tmp.getContext('2d'), extW, extH, l, ox, oy);
+        extCtx.save(); extCtx.globalAlpha = op; extCtx.globalCompositeOperation = blend; extCtx.drawImage(tmp, 0, 0); extCtx.restore();
+        releaseCanvas(tmp);
+      } else if (l.type === 'image') {
+        if (!l.params?.dataUrl) continue;
+        const img = await loadImageElement(l.params.dataUrl).catch(() => null);
+        if (!img) continue;
+        extCtx.save();
+        extCtx.globalAlpha = op;
+        extCtx.globalCompositeOperation = blend;
+        extCtx.translate(-ox, -oy);
+        drawImageFitted(extCtx, img, baseW, baseH, l.params.fit || 'cover');
+        extCtx.restore();
+      } else if (l.type === 'terrain') {
+        const track = this.gpxStore.getById(l.params?.trackId);
+        const { geo } = this.gpxStore.project(track?.id, baseW, baseH, showFooter);
+        const extGeo = makeExtendedGeo(geo);
+        if (!extGeo) continue;
+        const baseGridScale = isExport
+          ? Math.min(0.65, 1600 / Math.max(baseW, baseH))
+          : Math.min(1.0, 720 / Math.max(baseW, baseH));
+        // Zabezpečíme 1:1 veľkosť ditheringu aj fázové zarovnanie Bayer matice cez okraj plagátu
+        const cappedGridScale = Math.min(baseGridScale, (isExport ? 2100 : 1050) / Math.max(extW, extH));
+        try {
+          const res = await renderTerrainLayerToCanvas(l, track, extGeo, extW, extH, scaleF, isExport, {
+            gridScaleOverride: cappedGridScale,
+            ditherPhaseX: Math.round(ox * cappedGridScale),
+            ditherPhaseY: Math.round(oy * cappedGridScale)
+          });
+          extCtx.save(); extCtx.globalAlpha = op; extCtx.globalCompositeOperation = blend; extCtx.drawImage(res.canvas, 0, 0, extW, extH); extCtx.restore();
+          releaseCanvas(res.canvas);
+        } catch (_err) {
+          // Offline fallback: necháme aspoň zrkadlený okraj základného plátna
+        }
+      } else if (l.type === 'powder') {
+        const track = this.gpxStore.getById(l.params?.trackId);
+        const { points, geo } = this.gpxStore.project(track?.id, baseW, baseH, showFooter);
+        const extGeo = makeExtendedGeo(geo);
+        if (!extGeo) continue;
+        const sPts = shiftPoints(points);
+        if (isExport) {
+          const pCvs = await renderPowderLayerAsync(l, sPts, extGeo, extW, extH, scaleF);
+          extCtx.save(); extCtx.globalAlpha = op; extCtx.globalCompositeOperation = blend; extCtx.drawImage(pCvs, 0, 0); extCtx.restore();
+          releaseCanvas(pCvs);
+        } else {
+          const res = await renderPowderLayerToCanvas(l, sPts, extGeo, extW, extH, scaleF, false);
+          extCtx.save(); extCtx.globalAlpha = op; extCtx.globalCompositeOperation = blend; extCtx.drawImage(res.canvas, 0, 0); extCtx.restore();
+          releaseCanvas(res.canvas);
+        }
+      } else if (l.type === 'bleed') {
+        const track = this.gpxStore.getById(l.params?.trackId);
+        const { points } = this.gpxStore.project(track?.id, baseW, baseH, showFooter);
+        const bCvs = renderBleedLayerToCanvas(l, shiftPoints(points), extW, extH, scaleF, isExport);
+        extCtx.save(); extCtx.globalAlpha = op; extCtx.globalCompositeOperation = blend; extCtx.drawImage(bCvs, 0, 0); extCtx.restore();
+        releaseCanvas(bCvs);
+      } else if (l.type === 'shapes') {
+        const track = this.gpxStore.getById(l.params?.trackId);
+        const { points } = this.gpxStore.project(track?.id, baseW, baseH, showFooter);
+        if (isExport) {
+          const sCvs = await renderShapesLayerAsync(l, shiftPoints(points), extW, extH, scaleF);
+          extCtx.save(); extCtx.globalAlpha = op; extCtx.globalCompositeOperation = blend; extCtx.drawImage(sCvs, 0, 0); extCtx.restore();
+          releaseCanvas(sCvs);
+        } else {
+          const res = renderShapesLayerToCanvas(l, shiftPoints(points), extW, extH, scaleF);
+          extCtx.save(); extCtx.globalAlpha = op; extCtx.globalCompositeOperation = blend; extCtx.drawImage(res.canvas, 0, 0); extCtx.restore();
+          releaseCanvas(res.canvas);
+        }
+      } else if (l.type === 'vector') {
+        const track = this.gpxStore.getById(l.params?.trackId);
+        const { points } = this.gpxStore.project(track?.id, baseW, baseH, showFooter);
+        drawVectorLayer(extCtx, extW, extH, shiftPoints(points), l, darkBg);
+      }
+    }
+
+    // 2. Presný stredný rám plátna prekryjeme 1:1 reálnym zloženým obrazom (zachová aj Štrbiny a Zorné kužele!)
+    if (baseCanvas) {
+      extCtx.clearRect(-ox, -oy, baseW, baseH);
+      extCtx.drawImage(baseCanvas, -ox, -oy);
+    }
+
+    return { canvas: extCanvas, ox, oy, W: extW, H: extH };
+  }
+
+  /** Asynchrónne dorátanie overscanu na pozadí pre 60fps náhľad bez zasekávania ťahania myšou */
+  _requestOpticOverscanPreview(layerId, opticLayerIndex, currentUnderlayCanvas, W, H, scaleF, srcBounds, underSig) {
+    const maxPad = Math.round(Math.max(W, H) * 0.60);
+    const quant = 160;
+    const roundPad = (v) => v <= 2 ? 0 : Math.min(maxPad, Math.ceil(v / quant) * quant);
+    const reqKey = `${W}x${H}|${roundPad(srcBounds.padLeft)}:${roundPad(srcBounds.padTop)}:${roundPad(srcBounds.padRight)}:${roundPad(srcBounds.padBottom)}|${underSig}`;
+
+    if (this.opticOverscanPending.get(layerId) === reqKey) return;
+    this.opticOverscanPending.set(layerId, reqKey);
+
+    // Zosnímame aktuálny stav podkladu PRED vykreslením samotného Optického kužeľa
+    const snap = document.createElement('canvas');
+    snap.width = W; snap.height = H;
+    snap.getContext('2d').drawImage(currentUnderlayCanvas, 0, 0);
+
+    this._buildOpticOverscanUnderlay(opticLayerIndex, snap, W, H, scaleF, srcBounds, false)
+      .then((ov) => {
+        releaseCanvas(snap);
+        if (this.opticOverscanPending.get(layerId) !== reqKey) {
+          if (ov) releaseCanvas(ov.canvas);
+          return;
+        }
+        this.opticOverscanPending.delete(layerId);
+        if (!ov) return;
+        const prev = this.opticOverscanCache.get(layerId);
+        if (prev) releaseCanvas(prev.canvas);
+        this.opticOverscanCache.set(layerId, { ...ov, underSig, reqKey });
+        this.opticCache.delete(layerId);
+        if (typeof this.onOpticOverscanReady === 'function') {
+          this.onOpticOverscanReady(layerId);
+        }
+      })
+      .catch(() => {
+        releaseCanvas(snap);
+        if (this.opticOverscanPending.get(layerId) === reqKey) {
+          this.opticOverscanPending.delete(layerId);
+        }
+      });
+  }
+
   /**
    * Čisté, nedeštruktívne zloženie celého zásobníka vrstiev zhora nadol (60fps).
    * Vypnutá vrstva sa len preskočí; jej uložené plátno v `slitStore` ostáva nedotknuté.
@@ -1066,10 +1279,38 @@ export class Compositor {
           targetCtx.restore();
         }
       } else if (layer.type === 'optic') {
-        const opticKey = `${W}x${H}|${underSig}|${JSON.stringify(layer.params || {})}`;
+        const wantExtend = (layer.params?.edgeMode || 'extend') === 'extend' && layer.params?.effectMode !== 'color-only';
+        let underlaySrc = targetCtx.canvas;
+        let ovTag = 'base';
+
+        if (wantExtend) {
+          const srcBounds = computeOpticSourceBounds(W, H, layer.params, this.scaleF);
+          if (srcBounds.needsOverscan) {
+            const ov = this.opticOverscanCache.get(layer.id);
+            const covers = !!(
+              ov && ov.underSig === underSig &&
+              ov.ox <= Math.max(-Math.round(Math.max(W, H) * 0.60), srcBounds.x0) &&
+              ov.oy <= Math.max(-Math.round(Math.max(W, H) * 0.60), srcBounds.y0) &&
+              (ov.ox + ov.W - 1) >= Math.min(W - 1 + Math.round(Math.max(W, H) * 0.60), srcBounds.x1) &&
+              (ov.oy + ov.H - 1) >= Math.min(H - 1 + Math.round(Math.max(W, H) * 0.60), srcBounds.y1)
+            );
+            if (covers) {
+              underlaySrc = ov;
+              ovTag = ov.reqKey;
+            } else {
+              if (ov && ov.underSig === underSig) {
+                underlaySrc = ov;
+                ovTag = ov.reqKey;
+              }
+              this._requestOpticOverscanPreview(layer.id, i, targetCtx.canvas, W, H, this.scaleF, srcBounds, underSig);
+            }
+          }
+        }
+
+        const opticKey = `${W}x${H}|${underSig}|${ovTag}|${JSON.stringify(layer.params || {})}`;
         let cached = this.opticCache.get(layer.id);
         if (!cached || cached.key !== opticKey) {
-          const res = renderOpticLayerToCanvas(layer, targetCtx.canvas, W, H, this.scaleF, cached?.canvas || null);
+          const res = renderOpticLayerToCanvas(layer, underlaySrc, W, H, this.scaleF, cached?.canvas || null);
           cached = { key: opticKey, canvas: res.canvas, geom: res.geom };
           this.opticCache.set(layer.id, cached);
         }
@@ -1300,12 +1541,23 @@ export class Compositor {
           releaseCanvas(sCvs);
           hasNonPaperUnderlay = true;
         } else if (layer.type === 'optic') {
-          const oCvs = await renderOpticLayerAsync(layer, simCanvas, simW, simH, scaleF, {
+          let opticUnderlay = simCanvas;
+          let ovObj = null;
+          if ((layer.params?.edgeMode || 'extend') === 'extend' && layer.params?.effectMode !== 'color-only') {
+            const srcBounds = computeOpticSourceBounds(simW, simH, layer.params, scaleF);
+            if (srcBounds.needsOverscan) {
+              if (onProgress) onProgress(Math.max(8, Math.round((slitDone / Math.max(1, slitLayers.length)) * 90)), `Dorátavam podklad za okrajom plagátu (${layer.name})...`);
+              ovObj = await this._buildOpticOverscanUnderlay(idx, simCanvas, simW, simH, scaleF, srcBounds, true);
+              if (ovObj) opticUnderlay = ovObj;
+            }
+          }
+          const oCvs = await renderOpticLayerAsync(layer, opticUnderlay, simW, simH, scaleF, {
             onProgress: (pct) => {
               if (onProgress) onProgress(Math.max(6, Math.min(92, pct)), `Optický kužeľ B1 (${dim.outW}×${dim.outH}) · ${pct}%`);
             },
             isCancelled
           });
+          if (ovObj) releaseCanvas(ovObj.canvas);
           simCtx.save(); simCtx.globalAlpha = op; simCtx.globalCompositeOperation = blend; simCtx.drawImage(oCvs, 0, 0); simCtx.restore();
           releaseCanvas(oCvs);
           hasNonPaperUnderlay = true;
@@ -1650,12 +1902,24 @@ export class Compositor {
           hasNonPaperUnderlay = true;
           await pushLayerOutput(sCvs, layerMeta);
         } else if (layer.type === 'optic') {
-          const oCvs = await renderOpticLayerAsync(layer, compCanvas, simW, simH, scaleF, {
+          let opticUnderlay = compCanvas;
+          let ovObj = null;
+          if ((layer.params?.edgeMode || 'extend') === 'extend' && layer.params?.effectMode !== 'color-only') {
+            const srcBounds = computeOpticSourceBounds(simW, simH, layer.params, scaleF);
+            if (srcBounds.needsOverscan) {
+              const stackIdx = layers.indexOf(layer);
+              if (onProgress) onProgress(Math.max(4, basePct), `Dorátavam podklad za okrajom (${layer.name})...`);
+              ovObj = await this._buildOpticOverscanUnderlay(stackIdx, compCanvas, simW, simH, scaleF, srcBounds, !isPreview);
+              if (ovObj) opticUnderlay = ovObj;
+            }
+          }
+          const oCvs = await renderOpticLayerAsync(layer, opticUnderlay, simW, simH, scaleF, {
             onProgress: (pct) => {
               if (onProgress) onProgress(Math.min(88, basePct + Math.round((pct / 100) * (88 / total))), `Optický kužeľ · ${pct}%`);
             },
             isCancelled
           });
+          if (ovObj) releaseCanvas(ovObj.canvas);
           compCtx.save(); compCtx.globalAlpha = op; compCtx.globalCompositeOperation = blend; compCtx.drawImage(oCvs, 0, 0); compCtx.restore();
           hasNonPaperUnderlay = true;
           await pushLayerOutput(oCvs, layerMeta);

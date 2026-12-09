@@ -60,10 +60,12 @@ function applyDithering(shadeBuf, gw, gh, params, scaleF) {
 
   if (mode === 'bayer4' || mode === 'bayer8') {
     const mat = mode === 'bayer8' ? BAYER_8 : BAYER_4, dim = mode === 'bayer8' ? 8 : 4, invN = 1 / (dim * dim);
+    const phaseX = params._ditherPhaseX || 0;
+    const phaseY = params._ditherPhaseY || 0;
     for (let y = 0; y < gh; y++) {
-      const by = Math.floor(y / stepCell) % dim, rowOff = y * gw;
+      const by = ((Math.floor((y + phaseY) / stepCell) % dim) + dim) % dim, rowOff = y * gw;
       for (let x = 0; x < gw; x++) {
-        const bx = Math.floor(x / stepCell) % dim;
+        const bx = ((Math.floor((x + phaseX) / stepCell) % dim) + dim) % dim;
         const v = clamp(shadeBuf[rowOff + x] + ((mat[by * dim + bx] + 0.5) * invN - 0.5) / maxL, 0, 1);
         out[rowOff + x] = Math.round(v * maxL) / maxL;
       }
@@ -159,9 +161,10 @@ function drawMarchingSquaresContours(ctx, dem, W, H, params, scaleF) {
   ctx.restore();
 }
 
-export async function renderTerrainLayerToCanvas(layer, track, geo, W, H, scaleF, isExport = false) {
+export async function renderTerrainLayerToCanvas(layer, track, geo, W, H, scaleF, isExport = false, opts = null) {
   const params = layer.params || {};
-  const gridScale = isExport ? Math.min(0.65, 1600 / Math.max(W, H)) : Math.min(1.0, 720 / Math.max(W, H));
+  const defaultGridScale = isExport ? Math.min(0.65, 1600 / Math.max(W, H)) : Math.min(1.0, 720 / Math.max(W, H));
+  const gridScale = (opts && opts.gridScaleOverride > 0) ? opts.gridScaleOverride : defaultGridScale;
   const key = buildGeoCacheKey(geo, gridScale);
 
   let dem = demGridCache.get(key);
@@ -180,7 +183,12 @@ export async function renderTerrainLayerToCanvas(layer, track, geo, W, H, scaleF
   if (mode === 'hillshade' || mode === 'hillshade-contours') {
     const shadeRaw = computeHillshadeBuffer(dem, params, solar, geo.rotationDeg);
     const ditherScaleEff = Math.max(0.5, (params.ditherScale ?? 1.0) * (dem.gw / (W / scaleF)));
-    const shade = applyDithering(shadeRaw, dem.gw, dem.gh, { ...params, ditherScale: ditherScaleEff }, 1);
+    const shade = applyDithering(shadeRaw, dem.gw, dem.gh, {
+      ...params,
+      ditherScale: ditherScaleEff,
+      _ditherPhaseX: opts?.ditherPhaseX || 0,
+      _ditherPhaseY: opts?.ditherPhaseY || 0
+    }, 1);
     const darkRgb = hexToRgb(params.tintDark || '#1b1e24'), lightRgb = hexToRgb(params.tintLight || '#f3efe6');
 
     const tmp = document.createElement('canvas');

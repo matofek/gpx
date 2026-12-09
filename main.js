@@ -7,10 +7,10 @@ import { bus, EVENTS } from './core/events.js';
 import { registry } from './core/registry.js';
 import { saveStoredTracks, loadStoredTracks, clearStoredTracks, savePrefs, loadPrefs } from './core/persistence.js';
 import { gpxStore, parseGpxXml, buildFullTrack } from './core/gpx-store.js?v=2.13';
-import { layerStack, BLEND_MODES, LAYER_TYPE_META } from './core/layer-stack.js?v=2.14';
+import { layerStack, BLEND_MODES, LAYER_TYPE_META } from './core/layer-stack.js?v=2.14.2';
 import { stepSlitSimulation, updateBladeEdgeMask } from './core/slit-engine.js?v=2.13';
 import { getScannerMaxCursor } from './core/slit-geometry.js';
-import { Compositor, getExportDimensions } from './core/compositor.js?v=2.14';
+import { Compositor, getExportDimensions } from './core/compositor.js?v=2.14.2';
 import { buildSchemaControls } from './core/ui-builder.js';
 
 import { register as regImpasto } from './modules/brushes/impasto.js';
@@ -22,11 +22,11 @@ import { register as regIves } from './modules/brushes/ives-fragment.js?v=2.13';
 import { register as regRadialToner } from './modules/brushes/radial-toner.js?v=2.13';
 import { register as regAngledLinear } from './modules/scanners/angled-linear.js?v=2.13';
 import { register as regNormalArc } from './modules/scanners/normal-arc.js';
-import { register as regTerrain, terrainLayerPlugin } from './modules/layers/terrain-layer.js?v=2.13';
+import { register as regTerrain, terrainLayerPlugin } from './modules/layers/terrain-layer.js?v=2.14.2';
 import { register as regBleed, bleedLayerPlugin } from './modules/layers/bleed-layer.js?v=2.13';
 import { register as regPowder, powderLayerPlugin } from './modules/layers/powder-layer.js?v=2.13';
 import { register as regShapes, getDefaultShapesParams } from './modules/layers/shapes-layer.js?v=2.13';
-import { register as regOptic, getDefaultOpticParams, resolveOpticGeometry } from './modules/layers/optic-layer.js?v=2.14';
+import { register as regOptic, getDefaultOpticParams, resolveOpticGeometry } from './modules/layers/optic-layer.js?v=2.14.2';
 import { getDefaultVectorParams } from './modules/layers/vector-renderer.js?v=2.13';
 import { HistoryManager } from './core/history.js?v=2.13';
 import { loadCustomFontFile, ensureLayerFontsLoaded } from './core/font-manager.js?v=2.13';
@@ -93,6 +93,7 @@ const el = {
 const displayCtx = el.displayCanvas.getContext('2d', { willReadFrequently: false });
 const cropCtx = el.cropCanvas.getContext('2d');
 const compositor = new Compositor(gpxStore, layerStack);
+compositor.onOpticOverscanReady = () => { if (!app.isExporting) compositor.composeToDisplay(displayCtx, true); };
 
 const history = new HistoryManager(40);
 
@@ -1487,12 +1488,29 @@ function renderOpticInspector(layer) {
     </div>
     <div id="optPullWrap" class="${showPull ? '' : 'hidden'}">
       <div class="control-group">
+        <label class="control-label" style="display:block; margin-bottom:4px;">Profil ťahu magnetu</label>
+        <select id="optPullProfile">
+          <option value="center-strong" ${(p.pullProfile || 'center-strong') === 'center-strong' ? 'selected' : ''}>${isRays ? 'Stred najviac → boky najmenej' : 'Najďalej od oka najviac → k oku menej'}</option>
+          <option value="edge-strong" ${p.pullProfile === 'edge-strong' ? 'selected' : ''}>${isRays ? 'Boky najviac → stred najmenej' : 'Najbližšie k oku najviac → von menej'}</option>
+          <option value="uniform" ${p.pullProfile === 'uniform' ? 'selected' : ''}>Rovnomerne cez celý kužeľ</option>
+        </select>
+      </div>
+      <div class="control-group">
         <div class="control-row"><label class="control-label">Sila pritiahnutia k oku (magnet)</label><span class="control-val" id="optPullVal">${p.pullStrength}%</span></div>
         <input type="range" id="optPull" min="0" max="100" step="1" value="${p.pullStrength}" />
       </div>
       <div class="control-group">
-        <div class="control-row"><label class="control-label">Akcent ťahu na najvzdialenejší úsek</label><span class="control-val" id="optPullCurveVal">${Number(p.pullCurve).toFixed(2)}×</span></div>
+        <div class="control-row"><label class="control-label">${isRays ? 'Sústredenie ťahu na stredový lúč' : 'Akcent ťahu na najvzdialenejší prstenec'}</label><span class="control-val" id="optPullCurveVal">${Number(p.pullCurve).toFixed(2)}×</span></div>
         <input type="range" id="optPullCurve" min="0.5" max="3.0" step="0.05" value="${p.pullCurve}" />
+      </div>
+      <div class="control-group control-divider">
+        <label class="control-label" style="display:block; margin-bottom:4px;">Okraj plagátu pri pritiahnutí</label>
+        <select id="optEdgeMode">
+          <option value="extend" ${(p.edgeMode || 'extend') === 'extend' ? 'selected' : ''}>Dorátať generovaný podklad (DEM reliéf / papier)</option>
+          <option value="mirror" ${p.edgeMode === 'mirror' ? 'selected' : ''}>Zrkadliť okraj plátna (bez pruhov)</option>
+          <option value="clamp" ${p.edgeMode === 'clamp' ? 'selected' : ''}>Natiahnuť krajný pixel</option>
+          <option value="transparent" ${p.edgeMode === 'transparent' ? 'selected' : ''}>Prázdny okraj (priehľadný)</option>
+        </select>
       </div>
     </div>
     <div id="optBlurWrap" class="${showBlur ? '' : 'hidden'}">
@@ -1509,6 +1527,8 @@ function renderOpticInspector(layer) {
     if (p.effectMode === 'color-only' && (p.colorOpacity ?? 0) < 40) p.colorOpacity = 90;
     renderLayerInspector(); redrawNow();
   });
+  secC.querySelector('#optPullProfile').addEventListener('change', (e) => { p.pullProfile = e.target.value; redrawNow(); });
+  secC.querySelector('#optEdgeMode').addEventListener('change', (e) => { p.edgeMode = e.target.value; redrawNow(); });
   secC.querySelector('#optPull').addEventListener('input', (e) => { p.pullStrength = +e.target.value; secC.querySelector('#optPullVal').textContent = `${p.pullStrength}%`; redrawDebounced(); });
   secC.querySelector('#optPullCurve').addEventListener('input', (e) => { p.pullCurve = +e.target.value; secC.querySelector('#optPullCurveVal').textContent = `${p.pullCurve.toFixed(2)}×`; redrawDebounced(); });
   secC.querySelector('#optBlur').addEventListener('input', (e) => { p.blurStrength = +e.target.value; secC.querySelector('#optBlurVal').textContent = `${p.blurStrength}%`; redrawDebounced(); });

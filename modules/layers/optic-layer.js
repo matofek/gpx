@@ -1,5 +1,5 @@
 /* ==========================================================================
- * ŠTRBINA // GPX v2.14 — Vrstva: Optický kužeľ (Magnetický lúč & Deformácia)
+ * ŠTRBINA // GPX v2.14.2 — Vrstva: Optický kužeľ (Magnetický lúč & Deformácia)
  *
  * Interaktívne zorné pole umiestňované priamo myšou na plátne (oko + smer):
  *  1. Radiálne lúče od oka k pohľadu (rovnomerné / v strede širšie)
@@ -35,9 +35,11 @@ export function getDefaultOpticParams() {
     gapSize: 18,                   // 2..65 (% podielu medzier)
 
     effectMode: 'magnet',          // 'magnet' | 'blur' | 'magnet-blur' | 'color-only'
+    pullProfile: 'center-strong',  // 'center-strong' | 'edge-strong' | 'uniform'
     pullStrength: 58,              // 0..100 (% magnetického pritiahnutia k oku)
-    pullCurve: 1.4,                // 0.5..3.0 (akcent ťahu na najvzdialenejšie úseky)
+    pullCurve: 1.4,                // 0.5..3.0 (akcent ťahu)
     blurStrength: 52,              // 0..100 (% progresívneho rozmazania do diaľky)
+    edgeMode: 'extend',            // 'extend' (dorátať DEM/papier) | 'mirror' | 'clamp' | 'transparent'
 
     colorOpacity: 32,              // 0..100 (% farebného tónovania / krytia lúčov)
     colorBlend: 'overlay',         // 'source-over' | 'multiply' | 'screen' | 'overlay'
@@ -267,18 +269,43 @@ function makeGaussianApprox(srcRgba, w, h, radiusPx) {
   return a;
 }
 
-/** Bilineárne vzorkovanie RGBA z orezaného podkladového buffera */
-function sampleCropBilinear(buf, cw, ch, cropX, cropY, wx, wy, out) {
-  const lx = clamp(wx - cropX, 0, cw - 1.001);
-  const ly = clamp(wy - cropY, 0, ch - 1.001);
+/** Zrkadlenie súradnice do rozsahu [0 .. maxV] bez opakovania hraničných pásov */
+function reflectCoord(v, maxV) {
+  if (maxV <= 0) return 0;
+  let x = v;
+  if (x < 0) x = -x;
+  const period = maxV * 2;
+  x = x % period;
+  return x > maxV ? (period - x) : x;
+}
+
+/** Bilineárne vzorkovanie RGBA z orezaného podkladového buffera (podporuje overscan, zrkadlenie, clamp aj priehľadnosť) */
+function sampleCropBilinear(buf, cw, ch, cropX, cropY, wx, wy, fallbackEdgeMode, out) {
+  let lx = wx - cropX;
+  let ly = wy - cropY;
+
+  if (fallbackEdgeMode === 'transparent') {
+    if (lx < 0 || lx > cw - 1 || ly < 0 || ly > ch - 1) {
+      out[0] = 0; out[1] = 0; out[2] = 0; out[3] = 0;
+      return;
+    }
+  } else if (fallbackEdgeMode === 'mirror') {
+    if (lx < 0 || lx > cw - 1) lx = reflectCoord(lx, cw - 1);
+    if (ly < 0 || ly > ch - 1) ly = reflectCoord(ly, ch - 1);
+  }
+
+  lx = clamp(lx, 0, Math.max(0, cw - 1.001));
+  ly = clamp(ly, 0, Math.max(0, ch - 1.001));
   const ix = lx | 0;
   const iy = ly | 0;
+  const ix1 = Math.min(cw - 1, ix + 1);
+  const iy1 = Math.min(ch - 1, iy + 1);
   const fx = lx - ix;
   const fy = ly - iy;
   const i00 = (iy * cw + ix) * 4;
-  const i10 = i00 + 4;
-  const i01 = i00 + cw * 4;
-  const i11 = i01 + 4;
+  const i10 = (iy * cw + ix1) * 4;
+  const i01 = (iy1 * cw + ix) * 4;
+  const i11 = (iy1 * cw + ix1) * 4;
   const w00 = (1 - fx) * (1 - fy);
   const w10 = fx * (1 - fy);
   const w01 = (1 - fx) * fy;
@@ -314,58 +341,134 @@ function applyRayColorTint(bgR, bgG, bgB, rayR, rayG, rayB, colA, blendMode) {
   ];
 }
 
-/** Vypočíta tesný bounding box kužeľa na plátne (W × H) */
-function computeConeBounds(geom, W, H, padPx) {
+/** Vypočíta tesný bounding box kužeľa v svetových súradniciach (voliteľne orezaný na W × H) */
+function computeConeBounds(geom, W, H, padPx, clampToCanvas = true) {
   const { ex, ey, aimRad, halfFov, radiusPx } = geom;
   let minX = ex, maxX = ex, minY = ey, maxY = ey;
   const check = (x, y) => {
     if (x < minX) minX = x; if (x > maxX) maxX = x;
     if (y < minY) minY = y; if (y > maxY) maxY = y;
   };
-  const steps = 24;
+  const steps = 28;
   for (let i = 0; i <= steps; i++) {
     const a = aimRad - halfFov + (i / steps) * (halfFov * 2);
     check(ex + Math.cos(a) * radiusPx, ey + Math.sin(a) * radiusPx);
   }
+  const x0 = Math.floor(minX - padPx);
+  const y0 = Math.floor(minY - padPx);
+  const x1 = Math.ceil(maxX + padPx);
+  const y1 = Math.ceil(maxY + padPx);
+  if (!clampToCanvas) return { x0, y0, x1, y1 };
   return {
-    x0: Math.max(0, Math.floor(minX - padPx)),
-    y0: Math.max(0, Math.floor(minY - padPx)),
-    x1: Math.min(W - 1, Math.ceil(maxX + padPx)),
-    y1: Math.min(H - 1, Math.ceil(maxY + padPx))
+    x0: Math.max(0, x0),
+    y0: Math.max(0, y0),
+    x1: Math.min(W - 1, x1),
+    y1: Math.min(H - 1, y1)
   };
 }
 
-/** Pripraví pracovný kontext (orezaný podklad + 5-úrovňový blur stack ak je potrebný) */
-function prepareOpticRenderContext(layer, underlayCanvas, W, H, scaleF) {
+/**
+ * Vypočíta presný rozsah zdrojových svetových súradníc potrebných pre magnetické pritiahnutie
+ * a rozmazanie (vrátane presahu mimo rám plagátu `[0..W, 0..H]` pre procedurálny overscan).
+ */
+export function computeOpticSourceBounds(W, H, params, scaleF = 1) {
+  const p = { ...getDefaultOpticParams(), ...(params || {}) };
+  const geom = resolveOpticGeometry(W, H, p);
+  const effectMode = p.effectMode || 'magnet';
+  const hasPull = (effectMode === 'magnet' || effectMode === 'magnet-blur') && (p.pullStrength ?? 58) > 0.5;
+  const hasBlur = (effectMode === 'blur' || effectMode === 'magnet-blur') && (p.blurStrength ?? 52) > 0.5;
+  const maxPullPx = hasPull ? (clamp(p.pullStrength ?? 58, 0, 100) / 100) * geom.radiusPx * 0.44 : 0;
+  const maxBlurPx = hasBlur ? (clamp(p.blurStrength ?? 52, 0, 100) / 100) * 26 * scaleF : 0;
+  const aa = Math.max(0.9, 1.0 * scaleF);
+
+  const coneBox = computeConeBounds(geom, W, H, Math.ceil(aa + 2), true);
+  if (coneBox.x1 < coneBox.x0 || coneBox.y1 < coneBox.y0 || effectMode === 'color-only') {
+    return { x0: 0, y0: 0, x1: W - 1, y1: H - 1, padLeft: 0, padTop: 0, padRight: 0, padBottom: 0, needsOverscan: false };
+  }
+
+  // Testujeme okrajové body kužeľa vnútri plátna + ich posun radiálne von o maxPullPx
+  const { ex, ey, aimRad, halfFov, radiusPx } = geom;
+  let minX = coneBox.x0, maxX = coneBox.x1, minY = coneBox.y0, maxY = coneBox.y1;
+  const expandFrom = (px, py) => {
+    const dx = px - ex, dy = py - ey;
+    const r = Math.hypot(dx, dy);
+    const ux = r > 0.5 ? dx / r : Math.cos(aimRad);
+    const uy = r > 0.5 ? dy / r : Math.sin(aimRad);
+    const sx = px + ux * maxPullPx;
+    const sy = py + uy * maxPullPx;
+    if (sx < minX) minX = sx; if (sx > maxX) maxX = sx;
+    if (sy < minY) minY = sy; if (sy > maxY) maxY = sy;
+  };
+
+  // Vzorkujeme obvod coneBoxu + oblúk kužeľa orezaný na plátno
+  const steps = 24;
+  for (let i = 0; i <= steps; i++) {
+    const t = i / steps;
+    expandFrom(lerp(coneBox.x0, coneBox.x1, t), coneBox.y0);
+    expandFrom(lerp(coneBox.x0, coneBox.x1, t), coneBox.y1);
+    expandFrom(coneBox.x0, lerp(coneBox.y0, coneBox.y1, t));
+    expandFrom(coneBox.x1, lerp(coneBox.y0, coneBox.y1, t));
+    const a = aimRad - halfFov + t * (halfFov * 2);
+    const ax = clamp(ex + Math.cos(a) * radiusPx, 0, W - 1);
+    const ay = clamp(ey + Math.sin(a) * radiusPx, 0, H - 1);
+    expandFrom(ax, ay);
+  }
+
+  const blurPad = Math.ceil(maxBlurPx + 6);
+  const x0 = Math.floor(minX - blurPad);
+  const y0 = Math.floor(minY - blurPad);
+  const x1 = Math.ceil(maxX + blurPad);
+  const y1 = Math.ceil(maxY + blurPad);
+
+  const padLeft = Math.max(0, -x0);
+  const padTop = Math.max(0, -y0);
+  const padRight = Math.max(0, x1 - (W - 1));
+  const padBottom = Math.max(0, y1 - (H - 1));
+  const needsOverscan = (padLeft > 2 || padTop > 2 || padRight > 2 || padBottom > 2);
+
+  return { x0, y0, x1, y1, padLeft, padTop, padRight, padBottom, needsOverscan };
+}
+
+/** Pripraví pracovný kontext (orezaný podklad vrátane prípadného overscanu + 5-úrovňový blur stack) */
+function prepareOpticRenderContext(layer, underlayInput, W, H, scaleF) {
   const params = { ...getDefaultOpticParams(), ...(layer.params || {}) };
   const geom = resolveOpticGeometry(W, H, params);
   const segments = buildOpticSegments(params);
   const effectMode = params.effectMode || 'magnet';
+  const edgeMode = params.edgeMode || 'extend';
+
+  const uCanvas = underlayInput && underlayInput.canvas ? underlayInput.canvas : underlayInput;
+  const uOx = underlayInput && typeof underlayInput.ox === 'number' ? underlayInput.ox : 0;
+  const uOy = underlayInput && typeof underlayInput.oy === 'number' ? underlayInput.oy : 0;
 
   const hasPull = (effectMode === 'magnet' || effectMode === 'magnet-blur') && (params.pullStrength ?? 58) > 0.5;
   const hasBlur = (effectMode === 'blur' || effectMode === 'magnet-blur') && (params.blurStrength ?? 52) > 0.5;
-  const isColorOnly = effectMode === 'color-only' || !underlayCanvas;
+  const isColorOnly = effectMode === 'color-only' || !uCanvas;
 
   const maxPullPx = hasPull ? (clamp(params.pullStrength ?? 58, 0, 100) / 100) * geom.radiusPx * 0.44 : 0;
   const pullCurve = clamp(params.pullCurve ?? 1.4, 0.4, 3.2);
   const maxBlurPx = hasBlur ? (clamp(params.blurStrength ?? 52, 0, 100) / 100) * 26 * scaleF : 0;
   const aa = Math.max(0.9, 1.0 * scaleF);
 
-  const coneBox = computeConeBounds(geom, W, H, Math.ceil(aa + 2));
+  const coneBox = computeConeBounds(geom, W, H, Math.ceil(aa + 2), true);
+  const srcBox = computeOpticSourceBounds(W, H, params, scaleF);
 
   let cropX = 0, cropY = 0, cw = 0, ch = 0;
   let blurLevels = null;
 
-  if (!isColorOnly && underlayCanvas && coneBox.x1 >= coneBox.x0 && coneBox.y1 >= coneBox.y0) {
-    const samplePad = Math.ceil(maxPullPx + maxBlurPx + 6);
-    const sBox = computeConeBounds(geom, W, H, samplePad);
-    cropX = sBox.x0;
-    cropY = sBox.y0;
-    cw = Math.max(1, sBox.x1 - sBox.x0 + 1);
-    ch = Math.max(1, sBox.y1 - sBox.y0 + 1);
+  if (!isColorOnly && uCanvas && coneBox.x1 >= coneBox.x0 && coneBox.y1 >= coneBox.y0) {
+    const uW = uCanvas.width;
+    const uH = uCanvas.height;
+    // Zdrojové okno v svetových súradniciach prienikom s dostupným podkladom (vrátane overscanu!)
+    cropX = Math.max(uOx, srcBox.x0);
+    cropY = Math.max(uOy, srcBox.y0);
+    const cropX1 = Math.min(uOx + uW - 1, srcBox.x1);
+    const cropY1 = Math.min(uOy + uH - 1, srcBox.y1);
+    cw = Math.max(1, cropX1 - cropX + 1);
+    ch = Math.max(1, cropY1 - cropY + 1);
 
-    const uCtx = underlayCanvas.getContext('2d', { willReadFrequently: true });
-    const baseData = new Uint8ClampedArray(uCtx.getImageData(cropX, cropY, cw, ch).data);
+    const uCtx = uCanvas.getContext('2d', { willReadFrequently: true });
+    const baseData = new Uint8ClampedArray(uCtx.getImageData(cropX - uOx, cropY - uOy, cw, ch).data);
 
     if (hasBlur && maxBlurPx >= 1.0) {
       blurLevels = [
@@ -380,24 +483,113 @@ function prepareOpticRenderContext(layer, underlayCanvas, W, H, scaleF) {
     }
   }
 
+  // Fallback za hranou dostupného buffera: pri 'extend' zrkadlíme (žiadne natiahnuté pruhy ak overscan dobieha)
+  const fallbackEdgeMode = edgeMode === 'extend' ? 'mirror' : edgeMode;
+
   return {
-    params, geom, segments, effectMode,
+    params, geom, segments, effectMode, fallbackEdgeMode,
     hasPull, hasBlur, isColorOnly,
     maxPullPx, pullCurve, aa,
     coneBox, cropX, cropY, cw, ch, blurLevels
   };
 }
 
+/** Vyhodnotí farbu a krytie jedného segmentu v bode (px, py) do poľa `outRgba` (R,G,B ∈ 0..255, A ∈ 0..1) */
+function evalOpticSegmentSample(seg, ctxObj, px, py, dx, dy, r, uRad, isRings, colA, colorBlend, rgba0, rgba1, outRgba) {
+  const { params, fallbackEdgeMode, hasPull, hasBlur, isColorOnly, maxPullPx, pullCurve, cropX, cropY, cw, ch, blurLevels } = ctxObj;
+
+  if (isColorOnly || !blurLevels) {
+    outRgba[0] = seg.r;
+    outRgba[1] = seg.g;
+    outRgba[2] = seg.b;
+    outRgba[3] = colA;
+    return;
+  }
+
+  // Výpočet zdrojových súradníc (magnetické pritiahnutie k oku: r_src = r + pullPx)
+  let srcX = px;
+  let srcY = py;
+  if (hasPull && r > 0.5) {
+    const profile = params.pullProfile || 'center-strong';
+    let pullPx;
+    if (isRings) {
+      // Kružnice: predvolene najvzdialenejší prstenec od oka priťahuje najviac!
+      if (profile === 'edge-strong') {
+        pullPx = maxPullPx * Math.pow(clamp(1 - seg.midT, 0, 1), pullCurve);
+      } else if (profile === 'uniform') {
+        pullPx = maxPullPx * 0.72;
+      } else {
+        pullPx = maxPullPx * Math.pow(seg.midT, pullCurve);
+      }
+    } else {
+      // Lúče: predvolene stredový lúč priťahuje k oku NAJVIAC, bočné lúče NAJMENEJ!
+      let rayStep;
+      if (profile === 'edge-strong') {
+        rayStep = 0.06 + 0.94 * Math.pow(seg.distFromCenter, pullCurve);
+      } else if (profile === 'uniform') {
+        rayStep = 1.0;
+      } else {
+        const centerFocus = clamp(1 - seg.distFromCenter, 0, 1);
+        rayStep = 0.06 + 0.94 * Math.pow(centerFocus, pullCurve);
+      }
+      const radialGrow = 0.28 + 0.72 * Math.pow(uRad, 0.9);
+      pullPx = maxPullPx * rayStep * radialGrow;
+    }
+    const invR = 1 / r;
+    srcX = px + dx * invR * pullPx;
+    srcY = py + dy * invR * pullPx;
+  }
+
+  let bgR, bgG, bgB, bgA;
+  if (hasBlur && blurLevels.length > 1) {
+    const uBlur = isRings ? seg.midT : uRad;
+    const bPos = clamp(Math.pow(uBlur, 1.3) * (blurLevels.length - 1), 0, blurLevels.length - 1);
+    const lvl0 = Math.floor(bPos);
+    const lvl1 = Math.min(blurLevels.length - 1, lvl0 + 1);
+    const bf = bPos - lvl0;
+
+    sampleCropBilinear(blurLevels[lvl0], cw, ch, cropX, cropY, srcX, srcY, fallbackEdgeMode, rgba0);
+    if (lvl1 === lvl0 || bf < 0.005) {
+      bgR = rgba0[0]; bgG = rgba0[1]; bgB = rgba0[2]; bgA = rgba0[3];
+    } else {
+      sampleCropBilinear(blurLevels[lvl1], cw, ch, cropX, cropY, srcX, srcY, fallbackEdgeMode, rgba1);
+      bgR = lerp(rgba0[0], rgba1[0], bf);
+      bgG = lerp(rgba0[1], rgba1[1], bf);
+      bgB = lerp(rgba0[2], rgba1[2], bf);
+      bgA = lerp(rgba0[3], rgba1[3], bf);
+    }
+  } else {
+    sampleCropBilinear(blurLevels[0], cw, ch, cropX, cropY, srcX, srcY, fallbackEdgeMode, rgba0);
+    bgR = rgba0[0]; bgG = rgba0[1]; bgB = rgba0[2]; bgA = rgba0[3];
+  }
+
+  let outR = bgR, outG = bgG, outB = bgB, outA = bgA / 255;
+  if (colA > 0.004) {
+    if (bgA < 4) {
+      outR = seg.r; outG = seg.g; outB = seg.b;
+      outA = colA;
+    } else {
+      const [tr, tg, tb] = applyRayColorTint(bgR, bgG, bgB, seg.r, seg.g, seg.b, colA, colorBlend);
+      outR = tr; outG = tg; outB = tb;
+      outA = Math.max(outA, colA);
+    }
+  }
+
+  outRgba[0] = outR;
+  outRgba[1] = outG;
+  outRgba[2] = outB;
+  outRgba[3] = outA;
+}
+
 /** Spracuje pruh riadkov [rowStart..rowEnd) vnútri bounding boxu kužeľa */
 function renderOpticRowBand(ctxObj, outData, W, rowStart, rowEnd) {
   const {
-    params, geom, segments, hasPull, hasBlur, isColorOnly,
-    maxPullPx, pullCurve, aa,
-    coneBox, cropX, cropY, cw, ch, blurLevels
+    params, geom, segments, isColorOnly, aa, coneBox
   } = ctxObj;
 
   const { ex, ey, aimRad, fovRad, halfFov, radiusPx } = geom;
   const isRings = (params.coneMode || 'rays') === 'rings';
+  const hasGaps = params.gapEnabled !== false && (params.gapSize ?? 18) > 0.2;
   const invFov = 1 / Math.max(1e-5, fovRad);
   const invRad = 1 / Math.max(1, radiusPx);
   const segCount = segments.length;
@@ -409,6 +601,8 @@ function renderOpticRowBand(ctxObj, outData, W, rowStart, rowEnd) {
 
   const rgba0 = new Float32Array(4);
   const rgba1 = new Float32Array(4);
+  const sampleA = new Float32Array(4);
+  const sampleB = new Float32Array(4);
 
   const x0 = coneBox.x0;
   const x1 = coneBox.x1;
@@ -430,127 +624,130 @@ function renderOpticRowBand(ctxObj, outData, W, rowStart, rowEnd) {
       const angEdgePx = r * (halfFov - absRel);
       if (angEdgePx < -aa) continue;
 
+      const aOuter = smoothstep(-aa, aa, radiusPx - r);
+      const aConeSide = r < 1.2 ? 1 : smoothstep(-aa, aa, angEdgePx);
+      const aPerimeter = aOuter * aConeSide;
+      if (aPerimeter < 0.004) continue;
+
       const uRad = clamp(r * invRad, 0, 1);
-      const tAng = (relAng + halfFov) * invFov;
+      const tAng = clamp((relAng + halfFov) * invFov, 0, 1);
 
-      // Vyhľadáme príslušný segment (lúč alebo prstenec) a vypočítame presný AA okraj
       let seg = null;
-      let mask = 0;
+      let blendSeg = null;
+      let blendW = 0;
+      let mask = aPerimeter;
 
-      if (isRings) {
-        const aCone = r < 1.2 ? 1 : smoothstep(-aa, aa, angEdgePx);
-        if (aCone < 0.004) continue;
+      if (!hasGaps) {
+        // BEZ MEDZIER: nulový pokles alfy na vnútorných hraniciach (žiadne švy ani čiary)!
+        // Na 1 px hranici medzi susednými segmentmi plynulo zmiešame ich farby pri 100 % krytí.
+        if (isRings) {
+          let sIdx = segCount - 1;
+          for (let s = 0; s < segCount; s++) {
+            if (uRad <= segments[s].t1) { sIdx = s; break; }
+          }
+          seg = segments[sIdx];
+          const halfAA = aa * 0.55;
+          if (sIdx > 0) {
+            const dPrev = (uRad - seg.t0) * radiusPx;
+            if (dPrev < halfAA) {
+              blendSeg = segments[sIdx - 1];
+              blendW = 0.5 * (1 - dPrev / halfAA);
+            }
+          }
+          if (!blendSeg && sIdx < segCount - 1) {
+            const dNext = (seg.t1 - uRad) * radiusPx;
+            if (dNext < halfAA) {
+              blendSeg = segments[sIdx + 1];
+              blendW = 0.5 * (1 - dNext / halfAA);
+            }
+          }
+        } else {
+          if (r < 1.5) {
+            seg = segments[segCount >> 1];
+          } else {
+            let sIdx = segCount - 1;
+            for (let s = 0; s < segCount; s++) {
+              if (tAng <= segments[s].t1) { sIdx = s; break; }
+            }
+            seg = segments[sIdx];
+            const halfAA = aa * 0.55;
+            const scalePx = r * fovRad;
+            if (sIdx > 0) {
+              const dPrev = (tAng - seg.t0) * scalePx;
+              if (dPrev < halfAA) {
+                blendSeg = segments[sIdx - 1];
+                blendW = 0.5 * (1 - dPrev / halfAA);
+              }
+            }
+            if (!blendSeg && sIdx < segCount - 1) {
+              const dNext = (seg.t1 - tAng) * scalePx;
+              if (dNext < halfAA) {
+                blendSeg = segments[sIdx + 1];
+                blendW = 0.5 * (1 - dNext / halfAA);
+              }
+            }
+          }
+        }
+      } else if (isRings) {
+        // S MEDZERAMI (Kružnice): ohraničená tolerancia, aby segment nikdy neukradol pixel susedovi
         const tol = aa * invRad;
         for (let s = 0; s < segCount; s++) {
           const cand = segments[s];
-          if (uRad >= cand.t0 - tol && uRad <= cand.t1 + tol) {
+          const gL = s > 0 ? Math.min(tol, (cand.t0 - segments[s - 1].t1) * 0.5) : tol;
+          const gR = s < segCount - 1 ? Math.min(tol, (segments[s + 1].t0 - cand.t1) * 0.5) : tol;
+          if (uRad >= cand.t0 - gL && uRad <= cand.t1 + gR) {
             seg = cand;
+            const dIn = s === 0 ? 999 : (uRad - cand.t0) * radiusPx;
+            const dOut = s === segCount - 1 ? 999 : (cand.t1 - uRad) * radiusPx;
+            mask = aPerimeter * smoothstep(-aa, aa, Math.min(dIn, dOut));
             break;
           }
         }
         if (!seg) continue;
-
-        const dIn = seg.t0 <= 0.0002 ? 999 : (uRad - seg.t0) * radiusPx;
-        const dOut = (seg.t1 - uRad) * radiusPx;
-        const aRing = smoothstep(-aa, aa, Math.min(dIn, dOut));
-        mask = aCone * aRing;
       } else {
-        const aOuter = smoothstep(-aa, aa, radiusPx - r);
-        if (aOuter < 0.004) continue;
-
+        // S MEDZERAMI (Lúče): presný AA s ochranou proti kradnutiu pixelov susedovi
         if (r < 1.5) {
-          // Presný vrchol oka: vezmeme stredový segment bez singularít
           seg = segments[segCount >> 1];
-          mask = aOuter;
         } else {
-          const tolAng = aa / (r * fovRad);
+          const scalePx = r * fovRad;
+          const tolAng = aa / Math.max(1e-5, scalePx);
           for (let s = 0; s < segCount; s++) {
             const cand = segments[s];
-            if (tAng >= cand.t0 - tolAng && tAng <= cand.t1 + tolAng) {
+            const gL = s > 0 ? Math.min(tolAng, (cand.t0 - segments[s - 1].t1) * 0.5) : tolAng;
+            const gR = s < segCount - 1 ? Math.min(tolAng, (segments[s + 1].t0 - cand.t1) * 0.5) : tolAng;
+            if (tAng >= cand.t0 - gL && tAng <= cand.t1 + gR) {
               seg = cand;
+              const dIn = s === 0 ? 999 : (tAng - cand.t0) * scalePx;
+              const dOut = s === segCount - 1 ? 999 : (cand.t1 - tAng) * scalePx;
+              mask = aPerimeter * smoothstep(-aa, aa, Math.min(dIn, dOut));
               break;
             }
           }
           if (!seg) continue;
-
-          const dAngEdge = r * Math.min(tAng - seg.t0, seg.t1 - tAng) * fovRad;
-          const aSeg = smoothstep(-aa, aa, dAngEdge);
-          mask = aOuter * aSeg;
         }
       }
 
       if (mask < 0.004) continue;
+
+      evalOpticSegmentSample(seg, ctxObj, px, py, dx, dy, r, uRad, isRings, colA, colorBlend, rgba0, rgba1, sampleA);
+      let outR = sampleA[0];
+      let outG = sampleA[1];
+      let outB = sampleA[2];
+      let outA = sampleA[3];
+
+      if (blendSeg && blendW > 0.005) {
+        evalOpticSegmentSample(blendSeg, ctxObj, px, py, dx, dy, r, uRad, isRings, colA, colorBlend, rgba0, rgba1, sampleB);
+        outR = lerp(outR, sampleB[0], blendW);
+        outG = lerp(outG, sampleB[1], blendW);
+        outB = lerp(outB, sampleB[2], blendW);
+        outA = lerp(outA, sampleB[3], blendW);
+      }
+
       const j = (rowOff + ix) * 4;
-
-      // Režim čisto farebných lúčov (bez deformácie podkladu)
-      if (isColorOnly || !blurLevels) {
-        outData[j]     = seg.r;
-        outData[j + 1] = seg.g;
-        outData[j + 2] = seg.b;
-        outData[j + 3] = clamp(Math.round(mask * colA * 255), 0, 255);
-        continue;
-      }
-
-      // Výpočet zdrojových súradníc (magnetické pritiahnutie k oku: r_src = r + pullPx!)
-      let srcX = px;
-      let srcY = py;
-      if (hasPull && r > 0.5) {
-        let pullPx;
-        if (isRings) {
-          // Každý prstenec vysekne svoj blok a priblíži ho k oku; najvzdialenejší prstenec priťahuje najviac!
-          pullPx = maxPullPx * Math.pow(seg.midT, pullCurve);
-        } else {
-          // Každý lúč má vlastný stupňovitý ťah (od stredu k okrajom) + rastúce pritiahnutie z diaľky k oku!
-          const rayStep = 0.28 + 0.72 * Math.pow(seg.distFromCenter, pullCurve * 0.85);
-          const radialGrow = 0.25 + 0.75 * Math.pow(uRad, pullCurve);
-          pullPx = maxPullPx * rayStep * radialGrow;
-        }
-        const invR = 1 / r;
-        srcX = px + dx * invR * pullPx;
-        srcY = py + dy * invR * pullPx;
-      }
-
-      // Vzorkovanie podkladu (buď ostrého, alebo progresívne rozmazaného s rastúcou vzdialenosťou od oka)
-      let bgR, bgG, bgB, bgA;
-      if (hasBlur && blurLevels.length > 1) {
-        const uBlur = isRings ? seg.midT : uRad;
-        const bPos = clamp(Math.pow(uBlur, 1.3) * (blurLevels.length - 1), 0, blurLevels.length - 1);
-        const lvl0 = Math.floor(bPos);
-        const lvl1 = Math.min(blurLevels.length - 1, lvl0 + 1);
-        const bf = bPos - lvl0;
-
-        sampleCropBilinear(blurLevels[lvl0], cw, ch, cropX, cropY, srcX, srcY, rgba0);
-        if (lvl1 === lvl0 || bf < 0.005) {
-          bgR = rgba0[0]; bgG = rgba0[1]; bgB = rgba0[2]; bgA = rgba0[3];
-        } else {
-          sampleCropBilinear(blurLevels[lvl1], cw, ch, cropX, cropY, srcX, srcY, rgba1);
-          bgR = lerp(rgba0[0], rgba1[0], bf);
-          bgG = lerp(rgba0[1], rgba1[1], bf);
-          bgB = lerp(rgba0[2], rgba1[2], bf);
-          bgA = lerp(rgba0[3], rgba1[3], bf);
-        }
-      } else {
-        sampleCropBilinear(blurLevels[0], cw, ch, cropX, cropY, srcX, srcY, rgba0);
-        bgR = rgba0[0]; bgG = rgba0[1]; bgB = rgba0[2]; bgA = rgba0[3];
-      }
-
-      // Aplikácia farby lúča cez zvolený režim miešania
-      let outR = bgR, outG = bgG, outB = bgB, outA = (bgA / 255) * mask;
-      if (colA > 0.004) {
-        if (bgA < 4) {
-          outR = seg.r; outG = seg.g; outB = seg.b;
-          outA = mask * colA;
-        } else {
-          const [tr, tg, tb] = applyRayColorTint(bgR, bgG, bgB, seg.r, seg.g, seg.b, colA, colorBlend);
-          outR = tr; outG = tg; outB = tb;
-          outA = Math.max(outA, mask * colA);
-        }
-      }
-
       outData[j]     = clamp(Math.round(outR), 0, 255);
       outData[j + 1] = clamp(Math.round(outG), 0, 255);
       outData[j + 2] = clamp(Math.round(outB), 0, 255);
-      outData[j + 3] = clamp(Math.round(outA * 255), 0, 255);
+      outData[j + 3] = clamp(Math.round(outA * mask * 255), 0, 255);
     }
   }
 }

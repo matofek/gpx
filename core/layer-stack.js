@@ -7,7 +7,7 @@ import { createId, deepClone, DEFAULT_PALETTES, rgbToHex } from './utils.js?v=2.
 import { getDefaultGazeParams } from '../modules/layers/gaze-layer.js?v=2.13.2';
 import { getDefaultShapesParams } from '../modules/layers/shapes-layer.js?v=2.13';
 import { getDefaultVectorParams } from '../modules/layers/vector-renderer.js?v=2.13';
-import { getDefaultOpticParams } from '../modules/layers/optic-layer.js?v=2.14';
+import { getDefaultOpticParams } from '../modules/layers/optic-layer.js?v=2.14.2';
 
 export const BLEND_MODES = [
   { value: 'source-over', label: 'Normálny (source-over)' },
