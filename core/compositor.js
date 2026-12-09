@@ -16,6 +16,7 @@ import { renderTerrainLayerToCanvas } from '../modules/layers/terrain-layer.js?v
 import { renderBleedLayerToCanvas } from '../modules/layers/bleed-layer.js?v=2.13';
 import { renderPowderLayerToCanvas, renderPowderLayerAsync } from '../modules/layers/powder-layer.js?v=2.13';
 import { renderShapesLayerToCanvas, renderShapesLayerAsync } from '../modules/layers/shapes-layer.js?v=2.13';
+import { renderOpticLayerToCanvas, renderOpticLayerAsync, drawOpticReticle } from '../modules/layers/optic-layer.js?v=2.14';
 import { renderVectorLayerToCtx } from '../modules/layers/vector-renderer.js?v=2.13';
 import { buildZipBlob, encodeCanvasToPsdLayer, buildPsdBlob, triggerBlobDownload } from './layered-export.js?v=2.13';
 import {
@@ -396,9 +397,11 @@ export class Compositor {
     this.lastPowderMeta = null;
     this.shapesCache = new Map();
     this.lastShapesMeta = null;
+    this.opticCache = new Map();
     this.lastTerrainSolar = null;
     this.showReticle = true;
     this.isPickingGazeTarget = false;
+    this.isPlacingOptic = false;
   }
 
   /** Stabilný spodný okraj podľa existencie pätky (vypnutie oka neposunie vektor voči maľbe) */
@@ -433,6 +436,7 @@ export class Compositor {
     this.bleedCache.clear();
     this.powderCache.clear();
     this.shapesCache.clear();
+    this.opticCache.clear();
   }
 
   /** Vymaže cache jednej konkrétnej vrstvy (ostatné vrstvy zostanú nedotknuté) */
@@ -444,6 +448,7 @@ export class Compositor {
     this.bleedCache.delete(layerId);
     this.powderCache.delete(layerId);
     this.shapesCache.delete(layerId);
+    this.opticCache.delete(layerId);
   }
 
   /** Odstráni záznamy vrstiev, ktoré už v zásobníku neexistujú */
@@ -456,6 +461,7 @@ export class Compositor {
     for (const id of this.bleedCache.keys()) if (!valid.has(id)) this.bleedCache.delete(id);
     for (const id of this.powderCache.keys()) if (!valid.has(id)) this.powderCache.delete(id);
     for (const id of this.shapesCache.keys()) if (!valid.has(id)) this.shapesCache.delete(id);
+    for (const id of this.opticCache.keys()) if (!valid.has(id)) this.opticCache.delete(id);
   }
 
   /** Vráti uložený stav renderu (progress) všetkých vrstiev Štrbina pre JSON zálohu v4 */
@@ -701,6 +707,7 @@ export class Compositor {
       if (l.type === 'bleed' && this.bleedCache.has(l.id)) { hasNonPaper = true; break; }
       if (l.type === 'powder' && this.powderCache.has(l.id)) { hasNonPaper = true; break; }
       if (l.type === 'shapes' && this.shapesCache.has(l.id)) { hasNonPaper = true; break; }
+      if (l.type === 'optic') { hasNonPaper = true; break; }
       if (l.type === 'slit' && this.slitStore.get(l.id)?.hasRendered) { hasNonPaper = true; break; }
       if (l.type === 'vector') { hasNonPaper = true; break; }
       if (includePaperGrain && l.type === 'paper' && (l.params?.paperGrain ?? 0) > 2) { hasNonPaper = true; break; }
@@ -758,6 +765,10 @@ export class Compositor {
       } else if (l.type === 'shapes') {
         const c = this.shapesCache.get(l.id)?.canvas;
         if (c) { ctx.save(); ctx.globalAlpha = op; ctx.globalCompositeOperation = blend; ctx.drawImage(c, 0, 0, this.W, this.H); ctx.restore(); }
+      } else if (l.type === 'optic') {
+        const res = renderOpticLayerToCanvas(l, cvs, this.W, this.H, this.scaleF, null);
+        ctx.save(); ctx.globalAlpha = op; ctx.globalCompositeOperation = blend; ctx.drawImage(res.canvas, 0, 0, this.W, this.H); ctx.restore();
+        releaseCanvas(res.canvas);
       } else if (l.type === 'slit') {
         const e = this.slitStore.get(l.id);
         if (e && e.hasRendered) {
@@ -795,6 +806,7 @@ export class Compositor {
           (l.type === 'bleed' && this.bleedCache.has(l.id)) ||
           (l.type === 'powder' && this.powderCache.has(l.id)) ||
           (l.type === 'shapes' && this.shapesCache.has(l.id)) ||
+          (l.type === 'optic') ||
           (l.type === 'slit' && this.slitStore.get(l.id)?.hasRendered)) {
         hasVisibleUnder = true;
         break;
@@ -828,6 +840,10 @@ export class Compositor {
       } else if (l.type === 'shapes') {
         const c = this.shapesCache.get(l.id)?.canvas;
         if (c) { ctx.save(); ctx.globalAlpha = op; ctx.globalCompositeOperation = blend; ctx.drawImage(c, 0, 0, this.W, this.H); ctx.restore(); }
+      } else if (l.type === 'optic') {
+        const res = renderOpticLayerToCanvas(l, cvs, this.W, this.H, this.scaleF, null);
+        ctx.save(); ctx.globalAlpha = op; ctx.globalCompositeOperation = blend; ctx.drawImage(res.canvas, 0, 0, this.W, this.H); ctx.restore();
+        releaseCanvas(res.canvas);
       } else if (l.type === 'slit') {
         const e = this.slitStore.get(l.id);
         if (e && e.hasRendered) {
@@ -986,12 +1002,14 @@ export class Compositor {
       }
     }
 
+    let underSig = `${startIdx}`;
     for (let i = startIdx; i < layers.length; i++) {
       const layer = layers[i];
       if (!layer.visible) continue;
 
       const op = clamp((layer.opacity ?? 100) / 100, 0, 1);
       const blend = layer.blendMode || 'source-over';
+      const layerTag = `${layer.id}:${layer.type}:${layer.opacity}:${blend}`;
 
       if (layer.type === 'paper') {
         const pCvs = this.paperCache.get(layer.id)?.canvas;
@@ -1047,6 +1065,21 @@ export class Compositor {
           targetCtx.drawImage(c, 0, 0, W, H);
           targetCtx.restore();
         }
+      } else if (layer.type === 'optic') {
+        const opticKey = `${W}x${H}|${underSig}|${JSON.stringify(layer.params || {})}`;
+        let cached = this.opticCache.get(layer.id);
+        if (!cached || cached.key !== opticKey) {
+          const res = renderOpticLayerToCanvas(layer, targetCtx.canvas, W, H, this.scaleF, cached?.canvas || null);
+          cached = { key: opticKey, canvas: res.canvas, geom: res.geom };
+          this.opticCache.set(layer.id, cached);
+        }
+        if (cached?.canvas) {
+          targetCtx.save();
+          targetCtx.globalAlpha = op;
+          targetCtx.globalCompositeOperation = blend;
+          targetCtx.drawImage(cached.canvas, 0, 0, W, H);
+          targetCtx.restore();
+        }
       } else if (layer.type === 'slit') {
         const entry = this.slitStore.get(layer.id);
         if (!entry) continue;
@@ -1085,6 +1118,21 @@ export class Compositor {
         const track = this.gpxStore.getById(layer.params?.trackId);
         drawFooterLayer(targetCtx, W, H, track, this.gpxStore.transform, primarySlit, layer, darkBg);
       }
+
+      // Krátky podpis vrstvy pre automatickú invalidáciu Optického kužeľa nad ňou
+      let extraSig = '';
+      if (layer.type === 'paper') extraSig = this.paperCache.get(layer.id)?.key || '';
+      else if (layer.type === 'image') extraSig = this.imageLayerCache.get(layer.id)?.key || '';
+      else if (layer.type === 'terrain') extraSig = this.terrainCacheByLayer.get(layer.id)?.key || '';
+      else if (layer.type === 'bleed') extraSig = this.bleedCache.get(layer.id)?.key || '';
+      else if (layer.type === 'powder') extraSig = this.powderCache.get(layer.id)?.key || '';
+      else if (layer.type === 'shapes') extraSig = this.shapesCache.get(layer.id)?.key || '';
+      else if (layer.type === 'optic') extraSig = this.opticCache.get(layer.id)?.key?.slice(-24) || '';
+      else if (layer.type === 'slit') {
+        const se = this.slitStore.get(layer.id);
+        extraSig = se ? `${se.hasRendered ? 1 : 0}:${(se.progress || 0).toFixed(3)}:${se.isLiveSlice ? 1 : 0}:${layer.params?.affectUnderlay !== false ? 1 : 0}:${layer.params?.drawRoute !== false ? 1 : 0}` : '0';
+      } else if (layer.type === 'vector') extraSig = JSON.stringify(layer.params || {});
+      underSig += `|${layerTag}:${extraSig}`;
     }
 
     // Živá línia štrbiny alebo zameriavač cieľa T pre Zorný kužeľ (len v náhľade)
@@ -1099,6 +1147,13 @@ export class Compositor {
       } else if (this.showReticle && entry?.sim) {
         drawReticle(targetCtx, W, H, entry.sim.prevBlade, entry.sim.isReversed, entry.sim.isFinished);
       }
+    }
+
+    // Interaktívny zameriavač (OKO + SMER) pre vybraný Optický kužeľ (len v náhľade, nikdy v exporte)
+    const selectedLayer = this.layerStack.getSelected();
+    if (includeReticle && selectedLayer && selectedLayer.type === 'optic' && selectedLayer.visible &&
+        (this.showReticle || this.isPlacingOptic)) {
+      drawOpticReticle(targetCtx, W, H, selectedLayer.params, this.isPlacingOptic);
     }
   }
 
@@ -1243,6 +1298,16 @@ export class Compositor {
           });
           simCtx.save(); simCtx.globalAlpha = op; simCtx.globalCompositeOperation = blend; simCtx.drawImage(sCvs, 0, 0); simCtx.restore();
           releaseCanvas(sCvs);
+          hasNonPaperUnderlay = true;
+        } else if (layer.type === 'optic') {
+          const oCvs = await renderOpticLayerAsync(layer, simCanvas, simW, simH, scaleF, {
+            onProgress: (pct) => {
+              if (onProgress) onProgress(Math.max(6, Math.min(92, pct)), `Optický kužeľ B1 (${dim.outW}×${dim.outH}) · ${pct}%`);
+            },
+            isCancelled
+          });
+          simCtx.save(); simCtx.globalAlpha = op; simCtx.globalCompositeOperation = blend; simCtx.drawImage(oCvs, 0, 0); simCtx.restore();
+          releaseCanvas(oCvs);
           hasNonPaperUnderlay = true;
         } else if (layer.type === 'slit' && layer.params?.slitMode === 'gaze') {
           const previewEntry = this.slitStore.get(layer.id);
@@ -1584,6 +1649,16 @@ export class Compositor {
           compCtx.save(); compCtx.globalAlpha = op; compCtx.globalCompositeOperation = blend; compCtx.drawImage(sCvs, 0, 0); compCtx.restore();
           hasNonPaperUnderlay = true;
           await pushLayerOutput(sCvs, layerMeta);
+        } else if (layer.type === 'optic') {
+          const oCvs = await renderOpticLayerAsync(layer, compCanvas, simW, simH, scaleF, {
+            onProgress: (pct) => {
+              if (onProgress) onProgress(Math.min(88, basePct + Math.round((pct / 100) * (88 / total))), `Optický kužeľ · ${pct}%`);
+            },
+            isCancelled
+          });
+          compCtx.save(); compCtx.globalAlpha = op; compCtx.globalCompositeOperation = blend; compCtx.drawImage(oCvs, 0, 0); compCtx.restore();
+          hasNonPaperUnderlay = true;
+          await pushLayerOutput(oCvs, layerMeta);
         } else if (layer.type === 'slit' && layer.params?.slitMode === 'gaze') {
           const previewEntry = this.slitStore.get(layer.id);
           const targetFrac = (previewEntry && !previewEntry.isLiveSlice && previewEntry.progress > 0.01) ? previewEntry.progress : 1.0;

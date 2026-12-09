@@ -1,0 +1,706 @@
+/* ==========================================================================
+ * ŠTRBINA // GPX v2.14 — Vrstva: Optický kužeľ (Magnetický lúč & Deformácia)
+ *
+ * Interaktívne zorné pole umiestňované priamo myšou na plátne (oko + smer):
+ *  1. Radiálne lúče od oka k pohľadu (rovnomerné / v strede širšie)
+ *  2. Sústredné kružnicové prstence so stredom v oku (rovnomerné / pomerové)
+ *  - Počet úsekov 3..64 (od 3 širokých blokov po úzke úsečkovité lúče)
+ *  - Medzery vypnuté/zapnuté, rovnaké alebo dynamické
+ *  - Efekty podkladu:
+ *      • Magnetické pritiahnutie (vysekne plochu pod kužeľom a priblíži k oku;
+ *        segment najďalej od stredu oka priťahuje najviac)
+ *      • Progresívne rozmazanie do diaľky (O(1) multi-úrovňový Gaussian stack)
+ *      • Kombinácia Magnet + Rozmazanie, alebo čisto farebné lúče
+ *  - Plná podpora 5-farebných preddefinovaných aj vlastných paliet a ISO B1
+ * ========================================================================== */
+
+import {
+  DEFAULT_PALETTES, clamp, lerp, smoothstep, hexToRgb,
+  sampleColorStops, wrapAngleDiff
+} from '../../core/utils.js?v=2.13';
+
+export function getDefaultOpticParams() {
+  return {
+    eyeX: 22,                      // 0..100 (% šírky plátna)
+    eyeY: 52,                      // 0..100 (% výšky plátna)
+    aimAngle: 350,                 // 0..359 (° smer pohľadu z oka)
+    fovAngle: 72,                  // 10..180 (° uhol otvorenia kužeľa)
+    radiusPct: 64,                 // 15..160 (% kratšej strany plátna)
+
+    coneMode: 'rays',              // 'rays' (1. lúče od oka) | 'rings' (2. kružnice zo stredu oka)
+    distribution: 'center-wide',   // 'uniform' | 'center-wide' | 'eye-narrow'
+    segmentCount: 7,               // 3..64 (3 = široké časti .. 64 = úzke úsečkovité)
+    gapEnabled: true,
+    gapMode: 'dynamic',            // 'uniform' | 'dynamic'
+    gapSize: 18,                   // 2..65 (% podielu medzier)
+
+    effectMode: 'magnet',          // 'magnet' | 'blur' | 'magnet-blur' | 'color-only'
+    pullStrength: 58,              // 0..100 (% magnetického pritiahnutia k oku)
+    pullCurve: 1.4,                // 0.5..3.0 (akcent ťahu na najvzdialenejšie úseky)
+    blurStrength: 52,              // 0..100 (% progresívneho rozmazania do diaľky)
+
+    colorOpacity: 32,              // 0..100 (% farebného tónovania / krytia lúčov)
+    colorBlend: 'overlay',         // 'source-over' | 'multiply' | 'screen' | 'overlay'
+    colorFlow: 'symmetric',        // 'symmetric' | 'progressive' | 'alternating' | 'mono'
+
+    palette: 'custom',
+    customColors: {
+      bg: '#f3efe6',
+      c0: '#4c1d95',
+      c1: '#9d174d',
+      c2: '#e11d48',
+      c3: '#f472b6'
+    },
+    enabledStops: [true, true, true, true]
+  };
+}
+
+function resolvePaletteStops(params) {
+  const palKey = params?.palette || 'custom';
+  if (palKey === 'custom' && params?.customColors) {
+    const c = params.customColors;
+    return [
+      hexToRgb(c.c0 || '#4c1d95'),
+      hexToRgb(c.c1 || '#9d174d'),
+      hexToRgb(c.c2 || '#e11d48'),
+      hexToRgb(c.c3 || '#f472b6')
+    ];
+  }
+  return (DEFAULT_PALETTES[palKey] || DEFAULT_PALETTES.swiss).stops;
+}
+
+/** Vráti pozíciu oka a ovládacieho bodu smeru v pixeloch plátna (W, H) */
+export function resolveOpticGeometry(W, H, params) {
+  const p = params || getDefaultOpticParams();
+  const ex = clamp(Number(p.eyeX ?? 22), -20, 120) / 100 * W;
+  const ey = clamp(Number(p.eyeY ?? 52), -20, 120) / 100 * H;
+  const aimRad = ((Number(p.aimAngle ?? 350) % 360) * Math.PI) / 180;
+  const fovRad = (clamp(Number(p.fovAngle ?? 72), 6, 180) * Math.PI) / 180;
+  const radiusPx = Math.max(24, (clamp(Number(p.radiusPct ?? 64), 10, 180) / 100) * Math.min(W, H));
+
+  // Ovládací bod smeru leží na osi kužeľa (na vonkajšom oblúku, prípadne zarámovaný do dosahu)
+  const handleDist = Math.min(radiusPx, Math.min(W, H) * 0.55);
+  const aimX = ex + Math.cos(aimRad) * handleDist;
+  const aimY = ey + Math.sin(aimRad) * handleDist;
+
+  return { ex, ey, aimRad, fovRad, halfFov: fovRad * 0.5, radiusPx, aimX, aimY };
+}
+
+/**
+ * Rozdelí rozsah [0..1] na N segmentov (uhlových lúčov alebo kruhových prstencov)
+ * s podporou rovnomerného / pomerového delenia a rovnakých / dynamických medzier.
+ */
+export function buildOpticSegments(params) {
+  const n = clamp(Math.round(params.segmentCount ?? 7), 3, 64);
+  const distMode = params.distribution || 'center-wide';
+  const isRings = (params.coneMode || 'rays') === 'rings';
+  const gapEnabled = params.gapEnabled !== false;
+  const gapMode = params.gapMode || 'dynamic';
+  const gapPct = clamp(params.gapSize ?? 18, 0, 75);
+
+  const stops = resolvePaletteStops(params);
+  const enabledStops = params.enabledStops || [true, true, true, true];
+  const colorFlow = params.colorFlow || (isRings ? 'progressive' : 'symmetric');
+
+  const weights = new Array(n);
+  for (let i = 0; i < n; i++) {
+    const u = (i + 0.5) / n;
+    if (distMode === 'center-wide') {
+      const d = Math.abs(u - 0.5) * 2;
+      weights[i] = 0.26 + 0.74 * Math.pow(Math.cos(d * Math.PI * 0.5), 1.35);
+    } else if (distMode === 'eye-narrow') {
+      weights[i] = 0.32 + 0.98 * Math.pow(u, 1.15);
+    } else {
+      weights[i] = 1.0;
+    }
+  }
+
+  const nGaps = Math.max(0, n - 1);
+  let gapFracTotal = 0;
+  const gapWeights = new Array(nGaps);
+
+  if (gapEnabled && nGaps > 0 && gapPct > 0.2) {
+    gapFracTotal = Math.min(0.66, (gapPct / 100) * 0.62);
+    for (let g = 0; g < nGaps; g++) {
+      if (gapMode === 'dynamic') {
+        if (distMode === 'uniform') {
+          if (isRings) {
+            gapWeights[g] = 0.35 + 1.15 * ((g + 1) / n);
+          } else {
+            const d = Math.abs(((g + 1) / n) - 0.5) * 2;
+            gapWeights[g] = 0.35 + 0.95 * Math.cos(d * Math.PI * 0.5);
+          }
+        } else {
+          gapWeights[g] = (weights[g] + weights[g + 1]) * 0.5;
+        }
+      } else {
+        gapWeights[g] = 1.0;
+      }
+    }
+  }
+
+  const segTotal = 1 - gapFracTotal;
+  const sumW = weights.reduce((a, b) => a + b, 0) || 1;
+  const sumGW = gapWeights.reduce((a, b) => a + b, 0) || 1;
+
+  const segments = [];
+  let cur = 0;
+  for (let i = 0; i < n; i++) {
+    const sw = (weights[i] / sumW) * segTotal;
+    const t0 = cur;
+    const t1 = Math.min(1, cur + sw);
+    const midT = (t0 + t1) * 0.5;
+
+    // Farba segmentu z aktívnej 5-farebnej palety
+    let cNorm = 0;
+    const isMono = colorFlow === 'mono';
+    if (!isMono) {
+      if (colorFlow === 'symmetric') {
+        // Stred (midT = 0.5) -> Max (1), okraje (0 / 1) -> Min (0), presne ako príloha vľavo
+        cNorm = clamp(1 - Math.abs(midT - 0.5) * 2, 0, 1);
+      } else if (colorFlow === 'alternating') {
+        cNorm = (i % 4) / 3;
+      } else {
+        // 'progressive': od oka/prvého (0) po najvzdialenejší/posledný (1), ako príloha vpravo
+        cNorm = n > 1 ? (i / (n - 1)) : 0.5;
+      }
+    }
+    const rgb = sampleColorStops(stops, enabledStops, cNorm, isMono);
+
+    // Normalizovaná vzdialenosť segmentu od stredu / oka (pre magnetické pritiahnutie)
+    const distFromCenter = isRings
+      ? midT                                     // 0 pri oku -> 1 na vonkajšom oblúku
+      : clamp(Math.abs(midT - 0.5) * 2, 0, 1);   // 0 v osi -> 1 na vonkajších ramenách
+
+    segments.push({
+      idx: i,
+      t0,
+      t1,
+      midT,
+      distFromCenter,
+      r: rgb[0],
+      g: rgb[1],
+      b: rgb[2]
+    });
+
+    cur = t1;
+    if (i < nGaps && gapFracTotal > 0) {
+      cur += (gapWeights[i] / sumGW) * gapFracTotal;
+    }
+  }
+  return segments;
+}
+
+/* ==========================================================================
+ * RÝCHLY O(1) SEPARABILNÝ BOX BLUR (2 PRIECHODY = HLADKÝ GAUSSIAN)
+ * ========================================================================== */
+function boxBlurH(src, dst, w, h, rad) {
+  const win = rad * 2 + 1;
+  const inv = 1 / win;
+  for (let y = 0; y < h; y++) {
+    const row = y * w * 4;
+    let sr = 0, sg = 0, sb = 0, sa = 0;
+    for (let x = -rad; x <= rad; x++) {
+      const cx = x < 0 ? 0 : (x >= w ? w - 1 : x);
+      const j = row + cx * 4;
+      sr += src[j]; sg += src[j + 1]; sb += src[j + 2]; sa += src[j + 3];
+    }
+    for (let x = 0; x < w; x++) {
+      const o = row + x * 4;
+      dst[o]     = sr * inv;
+      dst[o + 1] = sg * inv;
+      dst[o + 2] = sb * inv;
+      dst[o + 3] = sa * inv;
+
+      const xOut = x - rad;
+      const xIn = x + rad + 1;
+      const jOut = row + (xOut < 0 ? 0 : xOut) * 4;
+      const jIn  = row + (xIn >= w ? w - 1 : xIn) * 4;
+      sr += src[jIn]     - src[jOut];
+      sg += src[jIn + 1] - src[jOut + 1];
+      sb += src[jIn + 2] - src[jOut + 2];
+      sa += src[jIn + 3] - src[jOut + 3];
+    }
+  }
+}
+
+function boxBlurV(src, dst, w, h, rad) {
+  const win = rad * 2 + 1;
+  const inv = 1 / win;
+  const stride = w * 4;
+  for (let x = 0; x < w; x++) {
+    const col = x * 4;
+    let sr = 0, sg = 0, sb = 0, sa = 0;
+    for (let y = -rad; y <= rad; y++) {
+      const cy = y < 0 ? 0 : (y >= h ? h - 1 : y);
+      const j = cy * stride + col;
+      sr += src[j]; sg += src[j + 1]; sb += src[j + 2]; sa += src[j + 3];
+    }
+    for (let y = 0; y < h; y++) {
+      const o = y * stride + col;
+      dst[o]     = sr * inv;
+      dst[o + 1] = sg * inv;
+      dst[o + 2] = sb * inv;
+      dst[o + 3] = sa * inv;
+
+      const yOut = y - rad;
+      const yIn = y + rad + 1;
+      const jOut = (yOut < 0 ? 0 : yOut) * stride + col;
+      const jIn  = (yIn >= h ? h - 1 : yIn) * stride + col;
+      sr += src[jIn]     - src[jOut];
+      sg += src[jIn + 1] - src[jOut + 1];
+      sb += src[jIn + 2] - src[jOut + 2];
+      sa += src[jIn + 3] - src[jOut + 3];
+    }
+  }
+}
+
+function makeGaussianApprox(srcRgba, w, h, radiusPx) {
+  const rad = Math.max(1, Math.round(radiusPx));
+  const a = new Uint8ClampedArray(srcRgba);
+  const b = new Uint8ClampedArray(srcRgba.length);
+  // 2 iterácie H+V dávajú plynulý, kruhový optický bokeh bez hranatých pásov
+  boxBlurH(a, b, w, h, rad);
+  boxBlurV(b, a, w, h, rad);
+  boxBlurH(a, b, w, h, rad);
+  boxBlurV(b, a, w, h, rad);
+  return a;
+}
+
+/** Bilineárne vzorkovanie RGBA z orezaného podkladového buffera */
+function sampleCropBilinear(buf, cw, ch, cropX, cropY, wx, wy, out) {
+  const lx = clamp(wx - cropX, 0, cw - 1.001);
+  const ly = clamp(wy - cropY, 0, ch - 1.001);
+  const ix = lx | 0;
+  const iy = ly | 0;
+  const fx = lx - ix;
+  const fy = ly - iy;
+  const i00 = (iy * cw + ix) * 4;
+  const i10 = i00 + 4;
+  const i01 = i00 + cw * 4;
+  const i11 = i01 + 4;
+  const w00 = (1 - fx) * (1 - fy);
+  const w10 = fx * (1 - fy);
+  const w01 = (1 - fx) * fy;
+  const w11 = fx * fy;
+
+  out[0] = buf[i00]     * w00 + buf[i10]     * w10 + buf[i01]     * w01 + buf[i11]     * w11;
+  out[1] = buf[i00 + 1] * w00 + buf[i10 + 1] * w10 + buf[i01 + 1] * w01 + buf[i11 + 1] * w11;
+  out[2] = buf[i00 + 2] * w00 + buf[i10 + 2] * w10 + buf[i01 + 2] * w01 + buf[i11 + 2] * w11;
+  out[3] = buf[i00 + 3] * w00 + buf[i10 + 3] * w10 + buf[i01 + 3] * w01 + buf[i11 + 3] * w11;
+}
+
+/** Zmieša farbu lúča na podkladový pixel podľa zvoleného `colorBlend` */
+function applyRayColorTint(bgR, bgG, bgB, rayR, rayG, rayB, colA, blendMode) {
+  if (colA <= 0.002) return [bgR, bgG, bgB];
+  let tr = rayR, tg = rayG, tb = rayB;
+  if (blendMode === 'multiply') {
+    tr = (bgR * rayR) / 255;
+    tg = (bgG * rayG) / 255;
+    tb = (bgB * rayB) / 255;
+  } else if (blendMode === 'screen') {
+    tr = 255 - ((255 - bgR) * (255 - rayR)) / 255;
+    tg = 255 - ((255 - bgG) * (255 - rayG)) / 255;
+    tb = 255 - ((255 - bgB) * (255 - rayB)) / 255;
+  } else if (blendMode === 'overlay') {
+    tr = bgR < 128 ? (2 * bgR * rayR) / 255 : 255 - (2 * (255 - bgR) * (255 - rayR)) / 255;
+    tg = bgG < 128 ? (2 * bgG * rayG) / 255 : 255 - (2 * (255 - bgG) * (255 - rayG)) / 255;
+    tb = bgB < 128 ? (2 * bgB * rayB) / 255 : 255 - (2 * (255 - bgB) * (255 - rayB)) / 255;
+  }
+  return [
+    lerp(bgR, tr, colA),
+    lerp(bgG, tg, colA),
+    lerp(bgB, tb, colA)
+  ];
+}
+
+/** Vypočíta tesný bounding box kužeľa na plátne (W × H) */
+function computeConeBounds(geom, W, H, padPx) {
+  const { ex, ey, aimRad, halfFov, radiusPx } = geom;
+  let minX = ex, maxX = ex, minY = ey, maxY = ey;
+  const check = (x, y) => {
+    if (x < minX) minX = x; if (x > maxX) maxX = x;
+    if (y < minY) minY = y; if (y > maxY) maxY = y;
+  };
+  const steps = 24;
+  for (let i = 0; i <= steps; i++) {
+    const a = aimRad - halfFov + (i / steps) * (halfFov * 2);
+    check(ex + Math.cos(a) * radiusPx, ey + Math.sin(a) * radiusPx);
+  }
+  return {
+    x0: Math.max(0, Math.floor(minX - padPx)),
+    y0: Math.max(0, Math.floor(minY - padPx)),
+    x1: Math.min(W - 1, Math.ceil(maxX + padPx)),
+    y1: Math.min(H - 1, Math.ceil(maxY + padPx))
+  };
+}
+
+/** Pripraví pracovný kontext (orezaný podklad + 5-úrovňový blur stack ak je potrebný) */
+function prepareOpticRenderContext(layer, underlayCanvas, W, H, scaleF) {
+  const params = { ...getDefaultOpticParams(), ...(layer.params || {}) };
+  const geom = resolveOpticGeometry(W, H, params);
+  const segments = buildOpticSegments(params);
+  const effectMode = params.effectMode || 'magnet';
+
+  const hasPull = (effectMode === 'magnet' || effectMode === 'magnet-blur') && (params.pullStrength ?? 58) > 0.5;
+  const hasBlur = (effectMode === 'blur' || effectMode === 'magnet-blur') && (params.blurStrength ?? 52) > 0.5;
+  const isColorOnly = effectMode === 'color-only' || !underlayCanvas;
+
+  const maxPullPx = hasPull ? (clamp(params.pullStrength ?? 58, 0, 100) / 100) * geom.radiusPx * 0.44 : 0;
+  const pullCurve = clamp(params.pullCurve ?? 1.4, 0.4, 3.2);
+  const maxBlurPx = hasBlur ? (clamp(params.blurStrength ?? 52, 0, 100) / 100) * 26 * scaleF : 0;
+  const aa = Math.max(0.9, 1.0 * scaleF);
+
+  const coneBox = computeConeBounds(geom, W, H, Math.ceil(aa + 2));
+
+  let cropX = 0, cropY = 0, cw = 0, ch = 0;
+  let blurLevels = null;
+
+  if (!isColorOnly && underlayCanvas && coneBox.x1 >= coneBox.x0 && coneBox.y1 >= coneBox.y0) {
+    const samplePad = Math.ceil(maxPullPx + maxBlurPx + 6);
+    const sBox = computeConeBounds(geom, W, H, samplePad);
+    cropX = sBox.x0;
+    cropY = sBox.y0;
+    cw = Math.max(1, sBox.x1 - sBox.x0 + 1);
+    ch = Math.max(1, sBox.y1 - sBox.y0 + 1);
+
+    const uCtx = underlayCanvas.getContext('2d', { willReadFrequently: true });
+    const baseData = new Uint8ClampedArray(uCtx.getImageData(cropX, cropY, cw, ch).data);
+
+    if (hasBlur && maxBlurPx >= 1.0) {
+      blurLevels = [
+        baseData,
+        makeGaussianApprox(baseData, cw, ch, Math.max(1, maxBlurPx * 0.16)),
+        makeGaussianApprox(baseData, cw, ch, Math.max(2, maxBlurPx * 0.38)),
+        makeGaussianApprox(baseData, cw, ch, Math.max(3, maxBlurPx * 0.68)),
+        makeGaussianApprox(baseData, cw, ch, Math.max(4, maxBlurPx * 1.00))
+      ];
+    } else {
+      blurLevels = [baseData];
+    }
+  }
+
+  return {
+    params, geom, segments, effectMode,
+    hasPull, hasBlur, isColorOnly,
+    maxPullPx, pullCurve, aa,
+    coneBox, cropX, cropY, cw, ch, blurLevels
+  };
+}
+
+/** Spracuje pruh riadkov [rowStart..rowEnd) vnútri bounding boxu kužeľa */
+function renderOpticRowBand(ctxObj, outData, W, rowStart, rowEnd) {
+  const {
+    params, geom, segments, hasPull, hasBlur, isColorOnly,
+    maxPullPx, pullCurve, aa,
+    coneBox, cropX, cropY, cw, ch, blurLevels
+  } = ctxObj;
+
+  const { ex, ey, aimRad, fovRad, halfFov, radiusPx } = geom;
+  const isRings = (params.coneMode || 'rays') === 'rings';
+  const invFov = 1 / Math.max(1e-5, fovRad);
+  const invRad = 1 / Math.max(1, radiusPx);
+  const segCount = segments.length;
+
+  const colA = isColorOnly
+    ? clamp((params.colorOpacity ?? 85) / 100, 0.05, 1)
+    : clamp((params.colorOpacity ?? 32) / 100, 0, 1);
+  const colorBlend = params.colorBlend || 'overlay';
+
+  const rgba0 = new Float32Array(4);
+  const rgba1 = new Float32Array(4);
+
+  const x0 = coneBox.x0;
+  const x1 = coneBox.x1;
+
+  for (let iy = rowStart; iy <= rowEnd; iy++) {
+    const py = iy + 0.5;
+    const dy = py - ey;
+    const rowOff = iy * W;
+
+    for (let ix = x0; ix <= x1; ix++) {
+      const px = ix + 0.5;
+      const dx = px - ex;
+      const r = Math.hypot(dx, dy);
+      if (r > radiusPx + aa) continue;
+
+      const ang = Math.atan2(dy, dx);
+      const relAng = wrapAngleDiff(ang - aimRad);
+      const absRel = Math.abs(relAng);
+      const angEdgePx = r * (halfFov - absRel);
+      if (angEdgePx < -aa) continue;
+
+      const uRad = clamp(r * invRad, 0, 1);
+      const tAng = (relAng + halfFov) * invFov;
+
+      // Vyhľadáme príslušný segment (lúč alebo prstenec) a vypočítame presný AA okraj
+      let seg = null;
+      let mask = 0;
+
+      if (isRings) {
+        const aCone = r < 1.2 ? 1 : smoothstep(-aa, aa, angEdgePx);
+        if (aCone < 0.004) continue;
+        const tol = aa * invRad;
+        for (let s = 0; s < segCount; s++) {
+          const cand = segments[s];
+          if (uRad >= cand.t0 - tol && uRad <= cand.t1 + tol) {
+            seg = cand;
+            break;
+          }
+        }
+        if (!seg) continue;
+
+        const dIn = seg.t0 <= 0.0002 ? 999 : (uRad - seg.t0) * radiusPx;
+        const dOut = (seg.t1 - uRad) * radiusPx;
+        const aRing = smoothstep(-aa, aa, Math.min(dIn, dOut));
+        mask = aCone * aRing;
+      } else {
+        const aOuter = smoothstep(-aa, aa, radiusPx - r);
+        if (aOuter < 0.004) continue;
+
+        if (r < 1.5) {
+          // Presný vrchol oka: vezmeme stredový segment bez singularít
+          seg = segments[segCount >> 1];
+          mask = aOuter;
+        } else {
+          const tolAng = aa / (r * fovRad);
+          for (let s = 0; s < segCount; s++) {
+            const cand = segments[s];
+            if (tAng >= cand.t0 - tolAng && tAng <= cand.t1 + tolAng) {
+              seg = cand;
+              break;
+            }
+          }
+          if (!seg) continue;
+
+          const dAngEdge = r * Math.min(tAng - seg.t0, seg.t1 - tAng) * fovRad;
+          const aSeg = smoothstep(-aa, aa, dAngEdge);
+          mask = aOuter * aSeg;
+        }
+      }
+
+      if (mask < 0.004) continue;
+      const j = (rowOff + ix) * 4;
+
+      // Režim čisto farebných lúčov (bez deformácie podkladu)
+      if (isColorOnly || !blurLevels) {
+        outData[j]     = seg.r;
+        outData[j + 1] = seg.g;
+        outData[j + 2] = seg.b;
+        outData[j + 3] = clamp(Math.round(mask * colA * 255), 0, 255);
+        continue;
+      }
+
+      // Výpočet zdrojových súradníc (magnetické pritiahnutie k oku: r_src = r + pullPx!)
+      let srcX = px;
+      let srcY = py;
+      if (hasPull && r > 0.5) {
+        let pullPx;
+        if (isRings) {
+          // Každý prstenec vysekne svoj blok a priblíži ho k oku; najvzdialenejší prstenec priťahuje najviac!
+          pullPx = maxPullPx * Math.pow(seg.midT, pullCurve);
+        } else {
+          // Každý lúč má vlastný stupňovitý ťah (od stredu k okrajom) + rastúce pritiahnutie z diaľky k oku!
+          const rayStep = 0.28 + 0.72 * Math.pow(seg.distFromCenter, pullCurve * 0.85);
+          const radialGrow = 0.25 + 0.75 * Math.pow(uRad, pullCurve);
+          pullPx = maxPullPx * rayStep * radialGrow;
+        }
+        const invR = 1 / r;
+        srcX = px + dx * invR * pullPx;
+        srcY = py + dy * invR * pullPx;
+      }
+
+      // Vzorkovanie podkladu (buď ostrého, alebo progresívne rozmazaného s rastúcou vzdialenosťou od oka)
+      let bgR, bgG, bgB, bgA;
+      if (hasBlur && blurLevels.length > 1) {
+        const uBlur = isRings ? seg.midT : uRad;
+        const bPos = clamp(Math.pow(uBlur, 1.3) * (blurLevels.length - 1), 0, blurLevels.length - 1);
+        const lvl0 = Math.floor(bPos);
+        const lvl1 = Math.min(blurLevels.length - 1, lvl0 + 1);
+        const bf = bPos - lvl0;
+
+        sampleCropBilinear(blurLevels[lvl0], cw, ch, cropX, cropY, srcX, srcY, rgba0);
+        if (lvl1 === lvl0 || bf < 0.005) {
+          bgR = rgba0[0]; bgG = rgba0[1]; bgB = rgba0[2]; bgA = rgba0[3];
+        } else {
+          sampleCropBilinear(blurLevels[lvl1], cw, ch, cropX, cropY, srcX, srcY, rgba1);
+          bgR = lerp(rgba0[0], rgba1[0], bf);
+          bgG = lerp(rgba0[1], rgba1[1], bf);
+          bgB = lerp(rgba0[2], rgba1[2], bf);
+          bgA = lerp(rgba0[3], rgba1[3], bf);
+        }
+      } else {
+        sampleCropBilinear(blurLevels[0], cw, ch, cropX, cropY, srcX, srcY, rgba0);
+        bgR = rgba0[0]; bgG = rgba0[1]; bgB = rgba0[2]; bgA = rgba0[3];
+      }
+
+      // Aplikácia farby lúča cez zvolený režim miešania
+      let outR = bgR, outG = bgG, outB = bgB, outA = (bgA / 255) * mask;
+      if (colA > 0.004) {
+        if (bgA < 4) {
+          outR = seg.r; outG = seg.g; outB = seg.b;
+          outA = mask * colA;
+        } else {
+          const [tr, tg, tb] = applyRayColorTint(bgR, bgG, bgB, seg.r, seg.g, seg.b, colA, colorBlend);
+          outR = tr; outG = tg; outB = tb;
+          outA = Math.max(outA, mask * colA);
+        }
+      }
+
+      outData[j]     = clamp(Math.round(outR), 0, 255);
+      outData[j + 1] = clamp(Math.round(outG), 0, 255);
+      outData[j + 2] = clamp(Math.round(outB), 0, 255);
+      outData[j + 3] = clamp(Math.round(outA * 255), 0, 255);
+    }
+  }
+}
+
+/** Rýchly synchrónny render pre náhľad 60fps */
+export function renderOpticLayerToCanvas(layer, underlayCanvas, W, H, scaleF, reuseCanvas = null) {
+  const outCanvas = reuseCanvas || document.createElement('canvas');
+  if (outCanvas.width !== W || outCanvas.height !== H) {
+    outCanvas.width = W;
+    outCanvas.height = H;
+  }
+  const ctx = outCanvas.getContext('2d');
+  const ctxObj = prepareOpticRenderContext(layer, underlayCanvas, W, H, scaleF);
+  const imgData = ctx.createImageData(W, H);
+
+  if (ctxObj.coneBox.y1 >= ctxObj.coneBox.y0 && ctxObj.coneBox.x1 >= ctxObj.coneBox.x0) {
+    renderOpticRowBand(ctxObj, imgData.data, W, ctxObj.coneBox.y0, ctxObj.coneBox.y1);
+  }
+  ctx.putImageData(imgData, 0, 0);
+  return { canvas: outCanvas, geom: ctxObj.geom };
+}
+
+/** Chunkovaný asynchrónny render pre plný ISO B1 export (150–300 DPI) */
+export function renderOpticLayerAsync(layer, underlayCanvas, W, H, scaleF, { onProgress = null, isCancelled = null } = {}) {
+  return new Promise((resolve, reject) => {
+    const outCanvas = document.createElement('canvas');
+    outCanvas.width = W;
+    outCanvas.height = H;
+    const ctx = outCanvas.getContext('2d');
+
+    if (onProgress) onProgress(8);
+    const ctxObj = prepareOpticRenderContext(layer, underlayCanvas, W, H, scaleF);
+    const imgData = ctx.createImageData(W, H);
+
+    const yStart = ctxObj.coneBox.y0;
+    const yEnd = ctxObj.coneBox.y1;
+    if (yEnd < yStart || ctxObj.coneBox.x1 < ctxObj.coneBox.x0) {
+      ctx.putImageData(imgData, 0, 0);
+      if (onProgress) onProgress(100);
+      resolve(outCanvas);
+      return;
+    }
+
+    let yCur = yStart;
+    const totalRows = Math.max(1, yEnd - yStart + 1);
+    const bandRows = Math.max(32, Math.round(140000 / Math.max(1, ctxObj.coneBox.x1 - ctxObj.coneBox.x0 + 1)));
+
+    function step() {
+      if (isCancelled && isCancelled()) {
+        outCanvas.width = 0; outCanvas.height = 0;
+        reject(new Error('CANCELLED'));
+        return;
+      }
+      const t0 = performance.now();
+      while (yCur <= yEnd && performance.now() - t0 < 22) {
+        const yNext = Math.min(yEnd, yCur + bandRows - 1);
+        renderOpticRowBand(ctxObj, imgData.data, W, yCur, yNext);
+        yCur = yNext + 1;
+      }
+      if (onProgress) {
+        const done = Math.min(totalRows, yCur - yStart);
+        onProgress(12 + Math.round((done / totalRows) * 86));
+      }
+      if (yCur <= yEnd) {
+        requestAnimationFrame(step);
+      } else {
+        ctx.putImageData(imgData, 0, 0);
+        if (onProgress) onProgress(100);
+        resolve(outCanvas);
+      }
+    }
+    requestAnimationFrame(step);
+  });
+}
+
+/**
+ * Interaktívny zameriavač Optického kužeľa (len v náhľade, nikdy v exporte):
+ * zobrazí obrys kužeľa, uchopiteľný bod OKO a bod SMER pre ovládanie myšou.
+ */
+export function drawOpticReticle(ctx, W, H, params, isPlaceMode = false) {
+  const geom = resolveOpticGeometry(W, H, params);
+  const { ex, ey, aimRad, halfFov, radiusPx, aimX, aimY } = geom;
+  const unit = Math.min(W, H) / 848;
+
+  ctx.save();
+
+  // Jemný technický obrys kužeľa + stredová os pohľadu
+  ctx.strokeStyle = isPlaceMode ? 'rgba(251, 146, 60, 0.92)' : 'rgba(249, 115, 22, 0.55)';
+  ctx.lineWidth = Math.max(1, 1.15 * unit);
+  ctx.setLineDash([5 * unit, 4 * unit]);
+
+  ctx.beginPath();
+  ctx.moveTo(ex, ey);
+  ctx.arc(ex, ey, radiusPx, aimRad - halfFov, aimRad + halfFov);
+  ctx.closePath();
+  ctx.stroke();
+
+  ctx.beginPath();
+  ctx.moveTo(ex, ey);
+  ctx.lineTo(aimX, aimY);
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  // 1. Rukoväť OKO (vrchol kužeľa)
+  const rEye = 9.5 * unit;
+  ctx.fillStyle = 'rgba(15, 16, 20, 0.72)';
+  ctx.beginPath();
+  ctx.arc(ex, ey, rEye, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.strokeStyle = '#f97316';
+  ctx.lineWidth = Math.max(1.4, 1.8 * unit);
+  ctx.stroke();
+
+  ctx.fillStyle = '#f97316';
+  ctx.beginPath();
+  ctx.arc(ex, ey, 3.0 * unit, 0, Math.PI * 2);
+  ctx.fill();
+
+  // 2. Rukoväť SMER (otočenie pohľadu)
+  const rAim = 7.5 * unit;
+  ctx.fillStyle = 'rgba(15, 16, 20, 0.75)';
+  ctx.beginPath();
+  ctx.arc(aimX, aimY, rAim, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = '#fb923c';
+  ctx.lineWidth = Math.max(1.3, 1.6 * unit);
+  ctx.stroke();
+
+  // Popisky OKO / SMER
+  ctx.font = `600 ${Math.round(9.5 * unit)}px "JetBrains Mono", monospace`;
+  ctx.fillStyle = 'rgba(249, 115, 22, 0.96)';
+  ctx.textBaseline = 'bottom';
+  ctx.textAlign = 'left';
+  ctx.fillText(isPlaceMode ? 'OKO · KLIKNI & ŤAHAJ SMER' : 'OKO', ex + rEye + 4 * unit, ey - 3 * unit);
+  ctx.fillText('SMER', aimX + rAim + 4 * unit, aimY - 2 * unit);
+
+  ctx.restore();
+}
+
+export const opticLayerPlugin = {
+  id: 'optic',
+  name: 'Optický kužeľ (Deformácia & Lúče)',
+  description: 'Magnetické pritiahnutie podkladu k oku, progresívne rozmazanie & farebné lúče',
+  order: 37,
+  params: [],
+  renderToCanvas: renderOpticLayerToCanvas,
+  renderAsync: renderOpticLayerAsync
+};
+
+export function register(registry) {
+  registry.registerLayerType(opticLayerPlugin);
+}

@@ -7,6 +7,7 @@ import { createId, deepClone, DEFAULT_PALETTES, rgbToHex } from './utils.js?v=2.
 import { getDefaultGazeParams } from '../modules/layers/gaze-layer.js?v=2.13.2';
 import { getDefaultShapesParams } from '../modules/layers/shapes-layer.js?v=2.13';
 import { getDefaultVectorParams } from '../modules/layers/vector-renderer.js?v=2.13';
+import { getDefaultOpticParams } from '../modules/layers/optic-layer.js?v=2.14';
 
 export const BLEND_MODES = [
   { value: 'source-over', label: 'Normálny (source-over)' },
@@ -25,6 +26,7 @@ export const LAYER_TYPE_META = {
   powder:  { label: 'Prach & Reliéf (DEM)', tag: 'PRH', defaultName: 'Prach & Reliéf' },
   bleed:   { label: 'Rozpitie (Voda & Akryl)', tag: 'VOD', defaultName: 'Rozpitie GPX' },
   shapes:  { label: 'Tvary po trase (Pilulky)', tag: 'TVR', defaultName: 'Pilulky GPX' },
+  optic:   { label: 'Optický kužeľ (Deformácia)', tag: 'OPT', defaultName: 'Optický kužeľ' },
   slit:    { label: 'Štrbina (GPX)',     tag: 'ŠTR', defaultName: 'Štrbina GPX' },
   vector:  { label: 'Vektorová stopa',   tag: 'VEK', defaultName: 'Vektorová stopa' },
   footer:  { label: 'Švajčiarska pätka', tag: 'TYP', defaultName: 'Typografická pätka' }
@@ -102,6 +104,8 @@ export function createLayer(type, overrides = {}) {
     };
   } else if (type === 'shapes') {
     base.params = getDefaultShapesParams();
+  } else if (type === 'optic') {
+    base.params = getDefaultOpticParams();
   } else if (type === 'slit') {
     base.params = {
       slitMode: 'slit', gazeParams: getDefaultGazeParams(),
@@ -147,7 +151,7 @@ export function createLayer(type, overrides = {}) {
     mergedParams.enabledStops = (Array.isArray(ovP.enabledStops) && ovP.enabledStops.length === 4 && ovP.enabledStops.some(Boolean))
       ? ovP.enabledStops.map(Boolean)
       : (base.params.enabledStops ? base.params.enabledStops.slice() : [true, true, true, true]);
-  } else if (type === 'shapes') {
+  } else if (type === 'shapes' || type === 'optic') {
     mergedParams.customColors = {
       ...(base.params.customColors || {}),
       ...(ovP.customColors && typeof ovP.customColors === 'object' ? ovP.customColors : {})

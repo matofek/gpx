@@ -7,10 +7,10 @@ import { bus, EVENTS } from './core/events.js';
 import { registry } from './core/registry.js';
 import { saveStoredTracks, loadStoredTracks, clearStoredTracks, savePrefs, loadPrefs } from './core/persistence.js';
 import { gpxStore, parseGpxXml, buildFullTrack } from './core/gpx-store.js?v=2.13';
-import { layerStack, BLEND_MODES, LAYER_TYPE_META } from './core/layer-stack.js?v=2.13.2';
+import { layerStack, BLEND_MODES, LAYER_TYPE_META } from './core/layer-stack.js?v=2.14';
 import { stepSlitSimulation, updateBladeEdgeMask } from './core/slit-engine.js?v=2.13';
 import { getScannerMaxCursor } from './core/slit-geometry.js';
-import { Compositor, getExportDimensions } from './core/compositor.js?v=2.13.2';
+import { Compositor, getExportDimensions } from './core/compositor.js?v=2.14';
 import { buildSchemaControls } from './core/ui-builder.js';
 
 import { register as regImpasto } from './modules/brushes/impasto.js';
@@ -26,6 +26,7 @@ import { register as regTerrain, terrainLayerPlugin } from './modules/layers/ter
 import { register as regBleed, bleedLayerPlugin } from './modules/layers/bleed-layer.js?v=2.13';
 import { register as regPowder, powderLayerPlugin } from './modules/layers/powder-layer.js?v=2.13';
 import { register as regShapes, getDefaultShapesParams } from './modules/layers/shapes-layer.js?v=2.13';
+import { register as regOptic, getDefaultOpticParams, resolveOpticGeometry } from './modules/layers/optic-layer.js?v=2.14';
 import { getDefaultVectorParams } from './modules/layers/vector-renderer.js?v=2.13';
 import { HistoryManager } from './core/history.js?v=2.13';
 import { loadCustomFontFile, ensureLayerFontsLoaded } from './core/font-manager.js?v=2.13';
@@ -38,7 +39,7 @@ regImpasto(registry); regStretch(registry); regToner(registry);
 regMagnet(registry); regWetInk(registry);
 regIves(registry); regRadialToner(registry);
 regAngledLinear(registry); regNormalArc(registry);
-regTerrain(registry); regBleed(registry); regPowder(registry); regShapes(registry); regGaze(registry);
+regTerrain(registry); regBleed(registry); regPowder(registry); regShapes(registry); regOptic(registry); regGaze(registry);
 
 const app = {
   aspect: 'b1-portrait',
@@ -49,6 +50,7 @@ const app = {
   isInstantRendering: false,
   isExporting: false,
   isPickingGazeTarget: false,
+  isPlacingOptic: false,
   cancelExportFlag: false,
   viewZoom: 1.0,
   viewPanX: 0,
@@ -139,6 +141,7 @@ async function applyHistorySnapshot(snap, directionLabel) {
   app.isPlaying = false;
   updatePlayButton();
   if (app.isPickingGazeTarget) setGazePickMode(false);
+  if (app.isPlacingOptic) setOpticPlaceMode(false);
 
   try {
     const prevAspect = app.aspect;
@@ -242,12 +245,26 @@ function getActiveSlitPair() {
 
 function setGazePickMode(active) {
   app.isPickingGazeTarget = !!active;
+  if (app.isPickingGazeTarget && app.isPlacingOptic) setOpticPlaceMode(false);
   compositor.isPickingGazeTarget = app.isPickingGazeTarget;
-  el.canvasStage.classList.toggle('picking-target', app.isPickingGazeTarget);
+  el.canvasStage.classList.toggle('picking-target', app.isPickingGazeTarget || app.isPlacingOptic);
   const pickBtn = document.getElementById('btnPickGazeTarget');
   if (pickBtn) {
     pickBtn.classList.toggle('active', app.isPickingGazeTarget);
     pickBtn.textContent = app.isPickingGazeTarget ? '⌖ Klikni / ťahaj cieľ na plátne (ESC)' : '⌖ Vybrať cieľ kliknutím na plátno';
+  }
+  compositor.composeToDisplay(displayCtx, true);
+}
+
+function setOpticPlaceMode(active) {
+  app.isPlacingOptic = !!active;
+  if (app.isPlacingOptic && app.isPickingGazeTarget) setGazePickMode(false);
+  compositor.isPlacingOptic = app.isPlacingOptic;
+  el.canvasStage.classList.toggle('picking-target', app.isPickingGazeTarget || app.isPlacingOptic);
+  const placeBtn = document.getElementById('btnPlaceOptic');
+  if (placeBtn) {
+    placeBtn.classList.toggle('active', app.isPlacingOptic);
+    placeBtn.textContent = app.isPlacingOptic ? '⌖ Klikni OKO a potiahni SMER na plátne (ESC)' : '⌖ Určiť oko a smer myšou na plátne';
   }
   compositor.composeToDisplay(displayCtx, true);
 }
@@ -772,6 +789,7 @@ function renderLayerInspector() {
   else if (layer.type === 'bleed') renderBleedInspector(layer);
   else if (layer.type === 'powder') renderPowderInspector(layer);
   else if (layer.type === 'shapes') renderShapesInspector(layer);
+  else if (layer.type === 'optic') renderOpticInspector(layer);
   else if (layer.type === 'image') renderImageInspector(layer);
   else if (layer.type === 'paper') renderPaperInspector(layer);
   else if (layer.type === 'vector') renderVectorInspector(layer);
@@ -1325,6 +1343,267 @@ function renderSlitInspector(layer) {
 
 
 
+
+
+function renderOpticInspector(layer) {
+  if (!layer.params) layer.params = {};
+  mergeDefaultsInPlace(layer.params, getDefaultOpticParams());
+  const p = layer.params;
+  if (!p.customColors) p.customColors = { ...getDefaultOpticParams().customColors };
+  if (!Array.isArray(p.enabledStops) || p.enabledStops.length !== 4) p.enabledStops = [true, true, true, true];
+
+  const redrawNow = () => {
+    compositor.invalidateLayer(layer.id);
+    compositor.composeToDisplay(displayCtx, true);
+  };
+  const redrawDebounced = debounce(redrawNow, 28);
+
+  const isRays = (p.coneMode || 'rays') === 'rays';
+  const showPull = p.effectMode === 'magnet' || p.effectMode === 'magnet-blur';
+  const showBlur = p.effectMode === 'blur' || p.effectMode === 'magnet-blur';
+
+  // Sekcia A: Poloha oka, smer & geometria kužeľa
+  const secA = document.createElement('div');
+  secA.className = 'section';
+  secA.innerHTML = `
+    <div class="section-head">
+      <span class="section-title">Oko, Smer &amp; Uhol kužeľa</span>
+      <button id="btnResetOpticGeom" class="sm" title="Vrátiť východiskovú polohu oka">↺ Reset</button>
+    </div>
+    <button id="btnPlaceOptic" class="${app.isPlacingOptic ? 'active' : ''}" style="width:100%; margin-bottom:8px;">
+      ${app.isPlacingOptic ? '⌖ Klikni OKO a potiahni SMER na plátne (ESC)' : '⌖ Určiť oko a smer myšou na plátne'}
+    </button>
+    <div class="mono-small" style="margin-bottom:8px; line-height:1.35;">Tip: rukoväte <b>OKO</b> a <b>SMER</b> môžeš na plátne ťahať myšou kedykoľvek priamo.</div>
+    <div class="control-group">
+      <div class="control-row"><label class="control-label">Uhol otvorenia kužeľa</label><span class="control-val" id="optFovVal">${p.fovAngle}°</span></div>
+      <input type="range" id="optFov" min="10" max="180" step="1" value="${p.fovAngle}" />
+    </div>
+    <div class="control-group">
+      <div class="control-row"><label class="control-label">Veľkosť / dosah kužeľa</label><span class="control-val" id="optRadVal">${p.radiusPct}%</span></div>
+      <input type="range" id="optRad" min="15" max="160" step="1" value="${p.radiusPct}" />
+    </div>
+    <div class="control-group">
+      <div class="control-row"><label class="control-label">Smer pohľadu</label><span class="control-val" id="optAimVal">${Math.round(p.aimAngle)}°</span></div>
+      <input type="range" id="optAim" min="0" max="359" step="1" value="${Math.round(p.aimAngle)}" />
+    </div>
+    <div class="offset-grid">
+      <div>
+        <div class="control-row"><label class="control-label">Pozícia oka X</label><span class="control-val" id="optEyeXVal">${Number(p.eyeX).toFixed(1)}%</span></div>
+        <input type="range" id="optEyeX" min="-10" max="110" step="0.5" value="${p.eyeX}" />
+      </div>
+      <div>
+        <div class="control-row"><label class="control-label">Pozícia oka Y</label><span class="control-val" id="optEyeYVal">${Number(p.eyeY).toFixed(1)}%</span></div>
+        <input type="range" id="optEyeY" min="-10" max="110" step="0.5" value="${p.eyeY}" />
+      </div>
+    </div>
+  `;
+  el.layerInspector.appendChild(secA);
+
+  secA.querySelector('#btnPlaceOptic').addEventListener('click', () => {
+    setOpticPlaceMode(!app.isPlacingOptic);
+    if (app.isPlacingOptic) showToast('Klikni na plátno pre polohu oka a potiahni myšou v smere pohľadu.');
+  });
+  secA.querySelector('#btnResetOpticGeom').addEventListener('click', () => {
+    const def = getDefaultOpticParams();
+    p.eyeX = def.eyeX; p.eyeY = def.eyeY; p.aimAngle = def.aimAngle; p.fovAngle = def.fovAngle; p.radiusPct = def.radiusPct;
+    renderLayerInspector(); redrawNow();
+  });
+  secA.querySelector('#optFov').addEventListener('input', (e) => { p.fovAngle = +e.target.value; secA.querySelector('#optFovVal').textContent = `${p.fovAngle}°`; redrawDebounced(); });
+  secA.querySelector('#optRad').addEventListener('input', (e) => { p.radiusPct = +e.target.value; secA.querySelector('#optRadVal').textContent = `${p.radiusPct}%`; redrawDebounced(); });
+  secA.querySelector('#optAim').addEventListener('input', (e) => { p.aimAngle = +e.target.value; secA.querySelector('#optAimVal').textContent = `${Math.round(p.aimAngle)}°`; redrawDebounced(); });
+  secA.querySelector('#optEyeX').addEventListener('input', (e) => { p.eyeX = +e.target.value; secA.querySelector('#optEyeXVal').textContent = `${p.eyeX.toFixed(1)}%`; redrawDebounced(); });
+  secA.querySelector('#optEyeY').addEventListener('input', (e) => { p.eyeY = +e.target.value; secA.querySelector('#optEyeYVal').textContent = `${p.eyeY.toFixed(1)}%`; redrawDebounced(); });
+
+  // Sekcia B: Štruktúra kužeľa (1. Lúče od oka vs. 2. Kružnice zo stredu oka) & Medzery
+  const secB = document.createElement('div');
+  secB.className = 'section';
+  secB.innerHTML = `
+    <div class="section-head"><span class="section-title">Delenie kužeľa &amp; Medzery</span></div>
+    <div class="mode-switch" id="optConeModeSwitch">
+      <button type="button" class="${isRays ? 'active' : ''}" data-cmode="rays">1. Lúče od oka</button>
+      <button type="button" class="${!isRays ? 'active' : ''}" data-cmode="rings">2. Kružnice z oka</button>
+    </div>
+    <div class="control-group">
+      <label class="control-label" style="display:block; margin-bottom:4px;">Šírka úsekov</label>
+      <select id="optDistSel">
+        <option value="uniform" ${p.distribution === 'uniform' ? 'selected' : ''}>a) Rovnomerné úseky</option>
+        <option value="center-wide" ${p.distribution === 'center-wide' ? 'selected' : ''}>b) V strede širšie, ku krajom užšie</option>
+        <option value="eye-narrow" ${p.distribution === 'eye-narrow' ? 'selected' : ''}>c) Od prvého úzke → k okraju širšie</option>
+      </select>
+    </div>
+    <div class="control-group">
+      <div class="control-row"><label class="control-label">Počet úsekov (3 široké ↔ 64 úzke)</label><span class="control-val" id="optSegCntVal">${p.segmentCount}</span></div>
+      <input type="range" id="optSegCnt" min="3" max="64" step="1" value="${p.segmentCount}" />
+    </div>
+    <label class="check-row" style="margin-top:8px;"><input type="checkbox" id="optGapOn" ${p.gapEnabled !== false ? 'checked' : ''} />Medzery medzi úsekmi</label>
+    <div id="optGapWrap" class="${p.gapEnabled !== false ? '' : 'hidden'}" style="margin-top:6px;">
+      <div class="control-group">
+        <label class="control-label" style="display:block; margin-bottom:4px;">Typ medzier</label>
+        <select id="optGapMode">
+          <option value="uniform" ${p.gapMode === 'uniform' ? 'selected' : ''}>Rovnaké medzery</option>
+          <option value="dynamic" ${p.gapMode === 'dynamic' ? 'selected' : ''}>Dynamické medzery</option>
+        </select>
+      </div>
+      <div class="control-group">
+        <div class="control-row"><label class="control-label">Šírka medzier</label><span class="control-val" id="optGapSizeVal">${p.gapSize}%</span></div>
+        <input type="range" id="optGapSize" min="2" max="65" step="1" value="${p.gapSize}" />
+      </div>
+    </div>
+  `;
+  el.layerInspector.appendChild(secB);
+
+  secB.querySelector('#optConeModeSwitch').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-cmode]');
+    if (!btn || btn.dataset.cmode === p.coneMode) return;
+    p.coneMode = btn.dataset.cmode;
+    // Prispôsobíme tok farieb tak, aby pri prstencoch išli od oka von a pri lúčoch symetricky
+    if (p.coneMode === 'rings' && p.colorFlow === 'symmetric') p.colorFlow = 'progressive';
+    else if (p.coneMode === 'rays' && p.colorFlow === 'progressive') p.colorFlow = 'symmetric';
+    renderLayerInspector(); redrawNow();
+  });
+  secB.querySelector('#optDistSel').addEventListener('change', (e) => { p.distribution = e.target.value; redrawNow(); });
+  secB.querySelector('#optSegCnt').addEventListener('input', (e) => { p.segmentCount = +e.target.value; secB.querySelector('#optSegCntVal').textContent = `${p.segmentCount}`; redrawDebounced(); });
+  secB.querySelector('#optGapOn').addEventListener('change', (e) => {
+    p.gapEnabled = e.target.checked;
+    secB.querySelector('#optGapWrap').classList.toggle('hidden', !p.gapEnabled);
+    redrawNow();
+  });
+  secB.querySelector('#optGapMode').addEventListener('change', (e) => { p.gapMode = e.target.value; redrawNow(); });
+  secB.querySelector('#optGapSize').addEventListener('input', (e) => { p.gapSize = +e.target.value; secB.querySelector('#optGapSizeVal').textContent = `${p.gapSize}%`; redrawDebounced(); });
+
+  // Sekcia C: Deformácia podkladu (Magnetické pritiahnutie & Progresívne rozmazanie)
+  const secC = document.createElement('div');
+  secC.className = 'section';
+  secC.innerHTML = `
+    <div class="section-head"><span class="section-title">Deformácia podkladu (Magnet &amp; Blur)</span></div>
+    <div class="control-group">
+      <label class="control-label" style="display:block; margin-bottom:4px;">Efekt kužeľa na podklad</label>
+      <select id="optEffectSel">
+        <option value="magnet" ${p.effectMode === 'magnet' ? 'selected' : ''}>Magnetické pritiahnutie k oku</option>
+        <option value="blur" ${p.effectMode === 'blur' ? 'selected' : ''}>Rozmazanie do diaľky od oka</option>
+        <option value="magnet-blur" ${p.effectMode === 'magnet-blur' ? 'selected' : ''}>Magnet + Rozmazanie naraz</option>
+        <option value="color-only" ${p.effectMode === 'color-only' ? 'selected' : ''}>Iba farebné lúče (bez deformácie)</option>
+      </select>
+    </div>
+    <div id="optPullWrap" class="${showPull ? '' : 'hidden'}">
+      <div class="control-group">
+        <div class="control-row"><label class="control-label">Sila pritiahnutia k oku (magnet)</label><span class="control-val" id="optPullVal">${p.pullStrength}%</span></div>
+        <input type="range" id="optPull" min="0" max="100" step="1" value="${p.pullStrength}" />
+      </div>
+      <div class="control-group">
+        <div class="control-row"><label class="control-label">Akcent ťahu na najvzdialenejší úsek</label><span class="control-val" id="optPullCurveVal">${Number(p.pullCurve).toFixed(2)}×</span></div>
+        <input type="range" id="optPullCurve" min="0.5" max="3.0" step="0.05" value="${p.pullCurve}" />
+      </div>
+    </div>
+    <div id="optBlurWrap" class="${showBlur ? '' : 'hidden'}">
+      <div class="control-group">
+        <div class="control-row"><label class="control-label">Sila rozmazania do diaľky</label><span class="control-val" id="optBlurVal">${p.blurStrength}%</span></div>
+        <input type="range" id="optBlur" min="0" max="100" step="1" value="${p.blurStrength}" />
+      </div>
+    </div>
+  `;
+  el.layerInspector.appendChild(secC);
+
+  secC.querySelector('#optEffectSel').addEventListener('change', (e) => {
+    p.effectMode = e.target.value;
+    if (p.effectMode === 'color-only' && (p.colorOpacity ?? 0) < 40) p.colorOpacity = 90;
+    renderLayerInspector(); redrawNow();
+  });
+  secC.querySelector('#optPull').addEventListener('input', (e) => { p.pullStrength = +e.target.value; secC.querySelector('#optPullVal').textContent = `${p.pullStrength}%`; redrawDebounced(); });
+  secC.querySelector('#optPullCurve').addEventListener('input', (e) => { p.pullCurve = +e.target.value; secC.querySelector('#optPullCurveVal').textContent = `${p.pullCurve.toFixed(2)}×`; redrawDebounced(); });
+  secC.querySelector('#optBlur').addEventListener('input', (e) => { p.blurStrength = +e.target.value; secC.querySelector('#optBlurVal').textContent = `${p.blurStrength}%`; redrawDebounced(); });
+
+  // Sekcia D: Farebnosť lúčov & Paleta (preddefinované + vlastná paleta)
+  const secD = document.createElement('div');
+  secD.className = 'section';
+  const cc = p.customColors;
+  const en = p.enabledStops;
+  secD.innerHTML = `
+    <div class="section-head"><span class="section-title">Farby lúčov &amp; Paleta</span></div>
+    <div class="control-group">
+      <div class="control-row"><label class="control-label">Intenzita farby lúčov (0% = čistá optika)</label><span class="control-val" id="optColOpVal">${p.colorOpacity}%</span></div>
+      <input type="range" id="optColOp" min="0" max="100" step="1" value="${p.colorOpacity}" />
+    </div>
+    <div class="grid-2" style="margin-bottom:8px;">
+      <div class="control-group">
+        <label class="control-label" style="display:block; margin-bottom:4px;">Miešanie farby</label>
+        <select id="optColBlend">
+          <option value="overlay" ${p.colorBlend === 'overlay' ? 'selected' : ''}>Prekrytie (overlay)</option>
+          <option value="multiply" ${p.colorBlend === 'multiply' ? 'selected' : ''}>Násobenie (multiply)</option>
+          <option value="screen" ${p.colorBlend === 'screen' ? 'selected' : ''}>Závoj (screen)</option>
+          <option value="source-over" ${p.colorBlend === 'source-over' ? 'selected' : ''}>Normálne (krycie)</option>
+        </select>
+      </div>
+      <div class="control-group">
+        <label class="control-label" style="display:block; margin-bottom:4px;">Rozloženie farieb</label>
+        <select id="optColFlow">
+          <option value="symmetric" ${p.colorFlow === 'symmetric' ? 'selected' : ''}>Symetricky zo stredu</option>
+          <option value="progressive" ${p.colorFlow === 'progressive' ? 'selected' : ''}>Postupne od oka von</option>
+          <option value="alternating" ${p.colorFlow === 'alternating' ? 'selected' : ''}>Striedavo po úsekoch</option>
+          <option value="mono" ${p.colorFlow === 'mono' ? 'selected' : ''}>Monochromatická</option>
+        </select>
+      </div>
+    </div>
+    <div class="control-divider">
+      <div class="palette-grid" id="optPaletteGrid">
+        ${Object.keys(DEFAULT_PALETTES).map(k => {
+          const pal = DEFAULT_PALETTES[k];
+          return `<button class="palette-btn ${p.palette === k ? 'active' : ''}" data-pal="${k}"><div class="palette-swatches"><span style="background:${rgbToHex(pal.bg)}"></span><span style="background:${rgbToHex(pal.stops[0])}"></span><span style="background:${rgbToHex(pal.stops[1])}"></span><span style="background:${rgbToHex(pal.stops[2])}"></span></div><span class="palette-name">${pal.name}</span></button>`;
+        }).join('')}
+        <button class="palette-btn ${p.palette === 'custom' ? 'active' : ''}" data-pal="custom"><div class="palette-swatches" id="optCustomSwatch"><span style="background:${cc.bg}"></span><span style="background:${cc.c0}"></span><span style="background:${cc.c1}"></span><span style="background:${cc.c2}"></span></div><span class="palette-name">Vlastná</span></button>
+      </div>
+      <div class="control-row" style="margin-top:6px; margin-bottom:2px;"><span class="control-label">Uzly palety kužeľa</span><span class="mono-small">klik na názov = zap/vyp</span></div>
+      <div class="custom-colors-grid" id="optColorsGrid">
+        <div class="color-slot"><input type="color" id="optBg" value="${cc.bg}" /><span>Papier</span></div>
+        ${['Farba 1', 'Farba 2', 'Farba 3', 'Farba 4'].map((lbl, idx) => `<div class="color-slot ${en[idx] ? '' : 'off'}" data-stop-slot="${idx}"><input type="color" id="optC${idx}" value="${cc['c' + idx]}" /><button type="button" class="color-toggle ${en[idx] ? 'active' : ''}" data-stop="${idx}"><span class="stop-dot"></span>${lbl}</button></div>`).join('')}
+      </div>
+    </div>
+  `;
+  el.layerInspector.appendChild(secD);
+
+  secD.querySelector('#optColOp').addEventListener('input', (e) => { p.colorOpacity = +e.target.value; secD.querySelector('#optColOpVal').textContent = `${p.colorOpacity}%`; redrawDebounced(); });
+  secD.querySelector('#optColBlend').addEventListener('change', (e) => { p.colorBlend = e.target.value; redrawNow(); });
+  secD.querySelector('#optColFlow').addEventListener('change', (e) => { p.colorFlow = e.target.value; redrawNow(); });
+
+  secD.querySelector('#optPaletteGrid').addEventListener('click', (e) => {
+    const btn = e.target.closest('.palette-btn'); if (!btn) return;
+    p.palette = btn.dataset.pal;
+    if (p.palette !== 'custom') {
+      const pal = DEFAULT_PALETTES[p.palette];
+      p.customColors = { bg: rgbToHex(pal.bg), c0: rgbToHex(pal.stops[0]), c1: rgbToHex(pal.stops[1]), c2: rgbToHex(pal.stops[2]), c3: rgbToHex(pal.stops[3]) };
+    }
+    renderLayerInspector(); redrawNow();
+  });
+
+  ['optBg', 'optC0', 'optC1', 'optC2', 'optC3'].forEach(cid => {
+    secD.querySelector(`#${cid}`).addEventListener('input', () => {
+      p.customColors = {
+        bg: secD.querySelector('#optBg').value, c0: secD.querySelector('#optC0').value,
+        c1: secD.querySelector('#optC1').value, c2: secD.querySelector('#optC2').value, c3: secD.querySelector('#optC3').value
+      };
+      p.palette = 'custom';
+      const paper = layerStack.getPaperLayer();
+      if (paper && cid === 'optBg') {
+        paper.params.color = p.customColors.bg;
+        compositor.invalidateLayer(paper.id);
+        refreshDisplayPreservingSlits({ refreshLiveSliceIfUncommitted: false });
+        return;
+      }
+      secD.querySelectorAll('.palette-btn').forEach(b => b.classList.toggle('active', b.dataset.pal === 'custom'));
+      const spans = secD.querySelectorAll('#optCustomSwatch span');
+      [p.customColors.bg, p.customColors.c0, p.customColors.c1, p.customColors.c2].forEach((col, i) => { if (spans[i]) spans[i].style.background = col; });
+      redrawDebounced();
+    });
+  });
+
+  secD.querySelector('#optColorsGrid').addEventListener('click', (e) => {
+    const btn = e.target.closest('.color-toggle'); if (!btn) return;
+    const idx = Number(btn.dataset.stop);
+    if (p.enabledStops[idx] && p.enabledStops.filter(Boolean).length <= 1) { showToast('Aspoň jedna farba musí zostať zapnutá.'); return; }
+    p.enabledStops[idx] = !p.enabledStops[idx];
+    renderLayerInspector(); redrawNow();
+  });
+}
 
 function renderShapesInspector(layer) {
   if (!layer.params) layer.params = {}; mergeDefaultsInPlace(layer.params, getDefaultShapesParams());
@@ -2403,7 +2682,7 @@ function bindEvents() {
   bus.on(EVENTS.LAYERS_CHANGED, () => { renderLayerListUI(); renderLayerInspector(); commitHistoryDebounced(); });
   el.layerInspector.addEventListener('change', () => commitHistoryDebounced());
   el.layerInspector.addEventListener('click', (e) => { if (e.target.closest('button')) commitHistoryDebounced(); });
-  bus.on(EVENTS.LAYER_SELECTED, () => { if (app.isPickingGazeTarget) setGazePickMode(false); renderLayerListUI(); renderLayerInspector(); });
+  bus.on(EVENTS.LAYER_SELECTED, () => { if (app.isPickingGazeTarget) setGazePickMode(false); if (app.isPlacingOptic) setOpticPlaceMode(false); renderLayerListUI(); renderLayerInspector(); compositor.composeToDisplay(displayCtx, true); });
 
   el.btnAddLayer.addEventListener('click', async () => {
     const type = el.addLayerTypeSelect.value;
@@ -2574,6 +2853,7 @@ function bindEvents() {
 
   el.canvasStage.addEventListener('wheel', (e) => { e.preventDefault(); setViewZoom(app.viewZoom * (e.deltaY < 0 ? 1.14 : (1 / 1.14)), e.clientX, e.clientY); }, { passive: false });
   let isPanning = false, isDraggingGazeTarget = false;
+  let opticDragMode = null; // null | 'eye' | 'aim' | 'place'
   let pSX = 0, pSY = 0, pIX = 0, pIY = 0;
 
   const clientToCanvasCoords = (clientX, clientY) => {
@@ -2611,8 +2891,75 @@ function bindEvents() {
     syncHudFromActiveSlit();
   };
 
+  const syncOpticSlidersDom = (p) => {
+    const setPair = (inpId, valId, num, txt) => {
+      const iEl = document.getElementById(inpId);
+      const vEl = document.getElementById(valId);
+      if (iEl) iEl.value = String(num);
+      if (vEl) vEl.textContent = txt;
+    };
+    setPair('optEyeX', 'optEyeXVal', p.eyeX, `${Number(p.eyeX).toFixed(1)}%`);
+    setPair('optEyeY', 'optEyeYVal', p.eyeY, `${Number(p.eyeY).toFixed(1)}%`);
+    setPair('optAim', 'optAimVal', Math.round(p.aimAngle), `${Math.round(p.aimAngle)}°`);
+  };
+
+  const applyOpticDragFromClient = (clientX, clientY, mode) => {
+    const sel = layerStack.getSelected();
+    if (!sel || sel.type !== 'optic') return;
+    const pt = clientToCanvasCoords(clientX, clientY);
+    if (!pt) return;
+    const p = sel.params;
+    if (mode === 'eye' || mode === 'place-start') {
+      p.eyeX = Math.round(clamp((pt.cx / Math.max(1, compositor.W)) * 100, -10, 110) * 10) / 10;
+      p.eyeY = Math.round(clamp((pt.cy / Math.max(1, compositor.H)) * 100, -10, 110) * 10) / 10;
+    } else if (mode === 'aim' || mode === 'place') {
+      const ex = (p.eyeX / 100) * compositor.W;
+      const ey = (p.eyeY / 100) * compositor.H;
+      const dx = pt.cx - ex;
+      const dy = pt.cy - ey;
+      if (Math.hypot(dx, dy) > 4) {
+        const deg = ((Math.atan2(dy, dx) * 180) / Math.PI + 360) % 360;
+        p.aimAngle = Math.round(deg);
+      }
+    }
+    syncOpticSlidersDom(p);
+    compositor.invalidateLayer(sel.id);
+    compositor.composeToDisplay(displayCtx, true);
+  };
+
   el.canvasStage.addEventListener('pointerdown', (e) => {
     if (e.target.closest('.zoom-controls') || e.target.closest('.render-overlay')) return;
+
+    // 0. Interaktívne ovládanie vybraného Optického kužeľa (OKO + SMER priamo na plátne)
+    const selLyr = layerStack.getSelected();
+    if (selLyr && selLyr.type === 'optic' && selLyr.visible) {
+      const cPt = clientToCanvasCoords(e.clientX, e.clientY);
+      if (cPt) {
+        if (app.isPlacingOptic) {
+          opticDragMode = 'place';
+          el.canvasStage.setPointerCapture(e.pointerId);
+          applyOpticDragFromClient(e.clientX, e.clientY, 'place-start');
+          return;
+        }
+        if (compositor.showReticle) {
+          const g = resolveOpticGeometry(compositor.W, compositor.H, selLyr.params);
+          const distEye = Math.hypot(cPt.cx - g.ex, cPt.cy - g.ey) * cPt.scaleScreen;
+          const distAim = Math.hypot(cPt.cx - g.aimX, cPt.cy - g.aimY) * cPt.scaleScreen;
+          if (distEye <= 24) {
+            opticDragMode = 'eye';
+            el.canvasStage.setPointerCapture(e.pointerId);
+            applyOpticDragFromClient(e.clientX, e.clientY, 'eye');
+            return;
+          }
+          if (distAim <= 24) {
+            opticDragMode = 'aim';
+            el.canvasStage.setPointerCapture(e.pointerId);
+            applyOpticDragFromClient(e.clientX, e.clientY, 'aim');
+            return;
+          }
+        }
+      }
+    }
 
     const { layer, entry } = getActiveSlitPair();
     if (layer && layer.visible && entry && entry.isGaze && isGazeTargetUsed(layer.params?.gazeParams)) {
@@ -2638,6 +2985,10 @@ function bindEvents() {
   });
 
   el.canvasStage.addEventListener('pointermove', (e) => {
+    if (opticDragMode) {
+      applyOpticDragFromClient(e.clientX, e.clientY, opticDragMode);
+      return;
+    }
     if (isDraggingGazeTarget) {
       applyGazeTargetFromClient(e.clientX, e.clientY);
       return;
@@ -2647,9 +2998,15 @@ function bindEvents() {
   });
 
   const endPan = () => {
+    if (opticDragMode) {
+      opticDragMode = null;
+      if (app.isPlacingOptic) setOpticPlaceMode(false);
+      commitHistory('Poloha optického kužeľa');
+    }
     if (isDraggingGazeTarget) {
       isDraggingGazeTarget = false;
       if (app.isPickingGazeTarget) setGazePickMode(false);
+      commitHistory('Poloha cieľa kužeľa');
     }
     isPanning = false;
     el.canvasStage.classList.remove('panning');
@@ -2668,6 +3025,7 @@ function bindEvents() {
       if ((k === 'z' && e.shiftKey) || k === 'y') { e.preventDefault(); performRedo(); return; }
     }
     if (['INPUT', 'SELECT', 'TEXTAREA'].includes(e.target.tagName)) return;
+    if (e.key === 'Escape' && app.isPlacingOptic) { setOpticPlaceMode(false); return; }
     if (e.key === 'Escape' && app.isPickingGazeTarget) { setGazePickMode(false); return; }
     if (e.code === 'Space') { e.preventDefault(); el.btnPlayPause.click(); }
     else if (e.key === 'r' || e.key === 'R') el.btnReset.click();
