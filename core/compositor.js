@@ -17,7 +17,7 @@ import { renderBleedLayerToCanvas } from '../modules/layers/bleed-layer.js?v=2.1
 import { renderPowderLayerToCanvas, renderPowderLayerAsync } from '../modules/layers/powder-layer.js?v=2.13';
 import { renderShapesLayerToCanvas, renderShapesLayerAsync } from '../modules/layers/shapes-layer.js?v=2.13';
 import { renderOpticLayerToCanvas, renderOpticLayerAsync, drawOpticReticle, computeOpticSourceBounds } from '../modules/layers/optic-layer.js?v=2.14.2';
-import { renderMatrixLayerToCanvas, drawMatrixLayerToCtx } from '../modules/layers/matrix-layer.js?v=2.15';
+import { renderMatrixLayerToCanvas, drawMatrixLayerToCtx } from '../modules/layers/matrix-layer.js?v=2.15.1';
 import { renderVectorLayerToCtx } from '../modules/layers/vector-renderer.js?v=2.13';
 import { buildZipBlob, encodeCanvasToPsdLayer, buildPsdBlob, triggerBlobDownload } from './layered-export.js?v=2.13';
 import {

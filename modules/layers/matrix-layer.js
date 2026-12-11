@@ -1,5 +1,5 @@
 /* ==========================================================================
- * ŠTRBINA // GPX v2.15 — Vrstva: Štvorčeková matica (Telemetrické šípky GPX)
+ * ŠTRBINA // GPX v2.15.1 — Vrstva: Štvorčeková matica (Telemetrické šípky GPX)
  *
  * Rozdelí vybraný úsek GPX trasy na pravidelnú bezškárovú maticu presných
  * štvorčekov (0 px medzery). Každý štvorček nesie:
@@ -39,6 +39,10 @@ export function getDefaultMatrixParams() {
     arrowColor: '#ffffff',
     colorMetric: 'grade',            // 'grade' | 'ele' | 'speed' | 'hr' | 'curvature' | 'decel' | 'progress'
     invertColor: false,
+    colorSmoothness: 100,            // 0..100 (% plynulosti prechodu; 0 % = tvrdé ploché zóny)
+    colorGroups: 0,                  // 0 = podľa aktívnych farieb palety | 2..12 skupín
+    colorGrouping: 0,                // 0..8 (zoskupovanie susedných buniek do súvislých blokov)
+    colorBinMode: 'linear',          // 'linear' (reálne hodnoty) | 'quantile' (vyvážené zastúpenie)
 
     // Paleta pozadia (predvolená inšpirovaná prílohou: tmavohnedá -> terakota -> okrová -> olivovo-béžová)
     palette: 'custom',
@@ -255,6 +259,115 @@ function resolveCellColorMetric(cell, metric, invert) {
   return invert ? (1 - v) : v;
 }
 
+/** Plynulá schodová kvantizácia: smoothness = 0 -> tvrdé ploché zóny, 1 -> plynulý gradient */
+function quantizeColorSmooth(t, groups, smoothness) {
+  const tc = clamp(t, 0, 1);
+  const M = Math.max(1, Math.round(groups));
+  if (M <= 1) return 0;
+  const s = clamp(smoothness, 0, 1);
+  if (s >= 0.999) return tc;
+
+  const u = tc * M;
+  if (s <= 0.001) {
+    const b = Math.min(M - 1, Math.floor(u));
+    return b / (M - 1);
+  }
+
+  const halfW = 0.5 * s;
+  const k = clamp(Math.round(u), 1, M - 1);
+  const dist = u - k;
+  let level;
+  if (Math.abs(dist) < halfW) {
+    const frac = (dist + halfW) / (2 * halfW);
+    level = (k - 1 + frac) / (M - 1);
+  } else {
+    const b = Math.min(M - 1, Math.floor(u));
+    level = b / (M - 1);
+  }
+
+  if (s > 0.75) {
+    const endBlend = (s - 0.75) / 0.25;
+    level = lerp(level, tc, endBlend);
+  }
+  return clamp(level, 0, 1);
+}
+
+/** Kvantilové (percentilové) zoradenie buniek s korektným spriemerovaním zhodných hodnôt */
+function computeQuantileRanks(vals) {
+  const n = vals.length;
+  const ranks = new Float64Array(n);
+  if (n <= 1) {
+    if (n === 1) ranks[0] = 0.5;
+    return ranks;
+  }
+  const order = Array.from({ length: n }, (_, i) => i).sort((a, b) => vals[a] - vals[b]);
+  let i = 0;
+  while (i < n) {
+    let j = i;
+    while (j + 1 < n && Math.abs(vals[order[j + 1]] - vals[order[i]]) < 1e-9) {
+      j += 1;
+    }
+    const avgRank = 0.5 * (i + j) / (n - 1);
+    for (let k = i; k <= j; k++) ranks[order[k]] = avgRank;
+    i = j + 1;
+  }
+  return ranks;
+}
+
+/** Pripraví finálne hodnoty tCol [0..1] pre všetky bunky vrátane zoskupovania, kvantilov a plynulosti */
+function buildCellColorValues(cells, params, activeStopCount) {
+  const n = cells.length;
+  const metric = params.colorMetric || 'grade';
+  const invert = !!params.invertColor;
+
+  const raw = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    raw[i] = resolveCellColorMetric(cells[i], metric, invert);
+  }
+
+  // 1. Voliteľné zoskupenie susedných buniek po trase (spája roztrúsené štvorčeky do farebných pásov)
+  const grpRad = clamp(Math.round(params.colorGrouping ?? 0), 0, 8);
+  let grouped = raw;
+  if (grpRad > 0 && n > 2) {
+    grouped = new Float64Array(n);
+    for (let i = 0; i < n; i++) {
+      let sum = 0, wSum = 0;
+      const lo = Math.max(0, i - grpRad);
+      const hi = Math.min(n - 1, i + grpRad);
+      for (let j = lo; j <= hi; j++) {
+        const w = grpRad + 1 - Math.abs(j - i);
+        sum += raw[j] * w;
+        wSum += w;
+      }
+      grouped[i] = sum / Math.max(1e-6, wSum);
+    }
+    // Pri čisto lineárnom delení zachováme plný kontrast [0..1] po vyhladení
+    let gMin = Infinity, gMax = -Infinity;
+    for (let i = 0; i < n; i++) {
+      if (grouped[i] < gMin) gMin = grouped[i];
+      if (grouped[i] > gMax) gMax = grouped[i];
+    }
+    if (gMax - gMin > 0.02) {
+      const invSpan = 1 / (gMax - gMin);
+      for (let i = 0; i < n; i++) grouped[i] = clamp((grouped[i] - gMin) * invSpan, 0, 1);
+    }
+  }
+
+  // 2. Voliteľné kvantilové (vyvážené) rozdelenie farieb
+  const mapped = (params.colorBinMode === 'quantile') ? computeQuantileRanks(grouped) : grouped;
+
+  // 3. Plynulosť prechodu (100 % = plynulý gradient, 0 % = ostré ploché skupiny)
+  const requestedGroups = Math.round(Number(params.colorGroups ?? 0));
+  const groups = requestedGroups >= 2 ? clamp(requestedGroups, 2, 12) : Math.max(1, activeStopCount);
+  const smoothness = clamp(Number(params.colorSmoothness ?? 100) / 100, 0, 1);
+
+  const out = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    out[i] = quantizeColorSmooth(mapped[i], groups, smoothness);
+  }
+  return out;
+}
+
 /**
  * Vykreslí celú štvorčekovú maticu s telemetrickými šípkami priamo na 2D kontext (náhľad aj ostrý B1).
  */
@@ -284,8 +397,8 @@ export function drawMatrixLayerToCtx(ctx, W, H, points, layer, showFooter = fals
 
   const stops = resolvePaletteStops(params);
   const enabledStops = params.enabledStops || [true, true, true, true];
-  const colorMetric = params.colorMetric || 'grade';
-  const invertColor = !!params.invertColor;
+  const activeStopCount = Math.max(1, enabledStops.filter(Boolean).length);
+  const cellColorsT = buildCellColorValues(meta.cells, params, activeStopCount);
   const readOrder = params.readOrder || 'ltr-rows';
 
   const headMin = clamp(Number(params.headMinPct ?? 14), 6, 48) / 100;
@@ -331,8 +444,8 @@ export function drawMatrixLayerToCtx(ctx, W, H, points, layer, showFooter = fals
     const cy = y0 + ch * 0.5;
     const S = Math.min(cw, ch);
 
-    // 1. Pozadie štvorčeka riadené GPX metrikou
-    const tCol = resolveCellColorMetric(cell, colorMetric, invertColor);
+    // 1. Pozadie štvorčeka riadené GPX metrikou (vrátane zgrupovania a plynulosti prechodu)
+    const tCol = cellColorsT[k];
     const rgb = sampleColorStops(stops, enabledStops, tCol, false);
     const bgR = Math.round(rgb[0]);
     const bgG = Math.round(rgb[1]);

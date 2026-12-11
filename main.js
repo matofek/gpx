@@ -7,10 +7,10 @@ import { bus, EVENTS } from './core/events.js';
 import { registry } from './core/registry.js';
 import { saveStoredTracks, loadStoredTracks, clearStoredTracks, savePrefs, loadPrefs } from './core/persistence.js';
 import { gpxStore, parseGpxXml, buildFullTrack } from './core/gpx-store.js?v=2.13';
-import { layerStack, BLEND_MODES, LAYER_TYPE_META } from './core/layer-stack.js?v=2.15';
+import { layerStack, BLEND_MODES, LAYER_TYPE_META } from './core/layer-stack.js?v=2.15.1';
 import { stepSlitSimulation, updateBladeEdgeMask } from './core/slit-engine.js?v=2.13';
 import { getScannerMaxCursor } from './core/slit-geometry.js';
-import { Compositor, getExportDimensions } from './core/compositor.js?v=2.15';
+import { Compositor, getExportDimensions } from './core/compositor.js?v=2.15.1';
 import { buildSchemaControls } from './core/ui-builder.js';
 
 import { register as regImpasto } from './modules/brushes/impasto.js';
@@ -27,7 +27,7 @@ import { register as regBleed, bleedLayerPlugin } from './modules/layers/bleed-l
 import { register as regPowder, powderLayerPlugin } from './modules/layers/powder-layer.js?v=2.13';
 import { register as regShapes, getDefaultShapesParams } from './modules/layers/shapes-layer.js?v=2.13';
 import { register as regOptic, getDefaultOpticParams, resolveOpticGeometry } from './modules/layers/optic-layer.js?v=2.14.2';
-import { register as regMatrix, getDefaultMatrixParams } from './modules/layers/matrix-layer.js?v=2.15';
+import { register as regMatrix, getDefaultMatrixParams } from './modules/layers/matrix-layer.js?v=2.15.1';
 import { getDefaultVectorParams } from './modules/layers/vector-renderer.js?v=2.13';
 import { HistoryManager } from './core/history.js?v=2.13';
 import { loadCustomFontFile, ensureLayerFontsLoaded } from './core/font-manager.js?v=2.13';
@@ -1512,6 +1512,30 @@ function renderMatrixInspector(layer) {
       </select>
     </div>
     <label class="check-row" style="margin-bottom:8px;"><input type="checkbox" id="matInvertCol" ${p.invertColor ? 'checked' : ''} />Obrátiť poradie farieb palety</label>
+    <div class="control-group control-divider">
+      <div class="control-row"><label class="control-label">Plynulosť prechodu farieb (0% = čisté skupiny)</label><span class="control-val" id="matColSmoothVal">${p.colorSmoothness ?? 100}%</span></div>
+      <input type="range" id="matColSmooth" min="0" max="100" step="1" value="${p.colorSmoothness ?? 100}" />
+    </div>
+    <div class="grid-2" style="margin-bottom:8px;">
+      <div class="control-group">
+        <label class="control-label" style="display:block; margin-bottom:4px;">Počet farebných skupín</label>
+        <select id="matColGroups">
+          <option value="0" ${Number(p.colorGroups ?? 0) === 0 ? 'selected' : ''}>Podľa palety (${en.filter(Boolean).length})</option>
+          ${[2, 3, 4, 5, 6, 8, 10, 12].map(v => `<option value="${v}" ${Number(p.colorGroups ?? 0) === v ? 'selected' : ''}>${v} skupín</option>`).join('')}
+        </select>
+      </div>
+      <div class="control-group">
+        <label class="control-label" style="display:block; margin-bottom:4px;">Delenie skupín</label>
+        <select id="matColBinMode">
+          <option value="linear" ${(p.colorBinMode || 'linear') === 'linear' ? 'selected' : ''}>Lineárne (reálne)</option>
+          <option value="quantile" ${p.colorBinMode === 'quantile' ? 'selected' : ''}>Vyvážené (kvantily)</option>
+        </select>
+      </div>
+    </div>
+    <div class="control-group">
+      <div class="control-row"><label class="control-label">Zoskupovanie susedných buniek (bloky)</label><span class="control-val" id="matColGrpVal">${p.colorGrouping ?? 0}</span></div>
+      <input type="range" id="matColGrp" min="0" max="8" step="1" value="${p.colorGrouping ?? 0}" />
+    </div>
     <div class="control-divider">
       <div class="palette-grid" id="matPaletteGrid">
         ${Object.keys(DEFAULT_PALETTES).map(k => {
@@ -1531,6 +1555,10 @@ function renderMatrixInspector(layer) {
 
   secC.querySelector('#matColorMetric').addEventListener('change', (e) => { p.colorMetric = e.target.value; triggerUpdate(); });
   secC.querySelector('#matInvertCol').addEventListener('change', (e) => { p.invertColor = e.target.checked; triggerUpdate(); });
+  secC.querySelector('#matColSmooth').addEventListener('input', (e) => { p.colorSmoothness = +e.target.value; secC.querySelector('#matColSmoothVal').textContent = `${p.colorSmoothness}%`; triggerDebounced(); });
+  secC.querySelector('#matColGroups').addEventListener('change', (e) => { p.colorGroups = Number(e.target.value); triggerUpdate(); });
+  secC.querySelector('#matColBinMode').addEventListener('change', (e) => { p.colorBinMode = e.target.value; triggerUpdate(); });
+  secC.querySelector('#matColGrp').addEventListener('input', (e) => { p.colorGrouping = +e.target.value; secC.querySelector('#matColGrpVal').textContent = `${p.colorGrouping}`; triggerDebounced(); });
 
   secC.querySelector('#matPaletteGrid').addEventListener('click', (e) => {
     const btn = e.target.closest('.palette-btn'); if (!btn) return;
