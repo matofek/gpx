@@ -1,19 +1,22 @@
 /* ==========================================================================
- * ŠTRBINA // GPX v2.15.1 — Vrstva: Štvorčeková matica (Telemetrické šípky GPX)
+ * ŠTRBINA // GPX v2.16 — Vrstva: Štvorčeková matica (Šípky, Horizont, Klin & Animácia)
  *
- * Rozdelí vybraný úsek GPX trasy na pravidelnú bezškárovú maticu presných
- * štvorčekov (0 px medzery). Každý štvorček nesie:
- *  - Farebné pozadie riadené zvolenou GPX metrikou cez 5-farebnú paletu
- *  - Vektorovú šípku cez stred bunky (od zadnej po prednú hranu štvorca):
- *      • Uhol šípky = sklon terénu (najstrmšie stúpanie nahor +90°,
- *        rovinka vodorovne 0°, najprudší zjazd nadol −90°)
- *      • Dĺžka trojuholníka hrotu = rýchlosť (najpomalšie krátky trojuholník,
- *        najrýchlejšie dlhý špicatý klin)
- *  - 100 % vektorová ostrosť v náhľade aj v ISO B1 (PNG, ZIP vrstvy aj PSD)
+ * Bezškárová mriežka presných štvorčekov (0 px medzery) s 3 geometrickými štýlmi:
+ *  1. Šípka (`arrow`): dĺžka trojuholníka podľa rýchlosti ALEBO pevný jednotný tvar
+ *  2. Stredový horizont (`horizon`): delenie štvorčeka cez stred pod uhlom sklonu
+ *     s voliteľným posunom pomeru plôch (alebo pruhmi) podľa rýchlosti
+ *  3. Klin z rohu (`corner-wedge`): rastúca hmota kopca z ľavého (stúpanie)
+ *     alebo pravého (klesanie) spodného rohu pod uhlom sklonu
+ *
+ * Ďalšie funkcie v2.16:
+ *  - Presný WCAG sRGB auto-kontrast (čierna/biela) + automatická inverzia vlastnej farby
+ *    tam, kde by splynula s podkladom (čierna na čiernej -> biela; na bielom ostane čierna)
+ *  - Zgrupovanie farieb, plynulosť prechodu (0–100 %) a kvantilové/lineárne delenie
+ *  - Posuvné okno a 60fps animácia cez celú GPX trasu alebo jej výrez (plynulá vlna / po bunke)
  * ========================================================================== */
 
 import {
-  DEFAULT_PALETTES, clamp, lerp, hexToRgb, sampleColorStops
+  DEFAULT_PALETTES, clamp, lerp, hexToRgb, sampleColorStops, wrapAngleDiff
 } from '../../core/utils.js?v=2.13';
 
 export function getDefaultMatrixParams() {
@@ -23,20 +26,32 @@ export function getDefaultMatrixParams() {
     marginPct: 0,                    // 0..18 (% vonkajšieho okraja / pasparty)
     readOrder: 'ltr-rows',           // 'ltr-rows' | 'snake' | 'ttb-cols'
 
-    // Telemetria -> Uhol šípky (sklon)
+    // Štýl grafiky v štvorčeku
+    cellStyle: 'arrow',              // 'arrow' | 'horizon' | 'corner-wedge'
+
+    // Telemetria -> Uhol (sklon)
     angleMode: 'zero-horizontal',    // 'zero-horizontal' | 'relative-full' | 'fixed-15'
     gradeSmoothing: 1,               // 0..4 (jemné vyhladenie sklonu medzi susednými bunkami)
 
-    // Telemetria -> Tvar šípky (rýchlosť -> dĺžka trojuholníka)
+    // 1. Šípka: variabilná podľa rýchlosti alebo pevný rovnaký tvar
+    arrowShapeMode: 'speed',         // 'speed' | 'fixed'
+    fixedHeadPct: 34,                // 12..82 (% dĺžky hrotu pri pevnom tvare šípky)
     headMinPct: 14,                  // 8..40 (% dĺžky šípky pri najnižšej rýchlosti)
     headMaxPct: 80,                  // 40..92 (% dĺžky šípky pri najvyššej rýchlosti)
-    speedCurve: 1.0,                 // 0.4..2.5 (citlivosť prechodu z krátkeho na dlhý hrot)
+    speedCurve: 1.0,                 // 0.4..2.5 (citlivosť prechodu podľa rýchlosti)
     shaftPct: 4.5,                   // 1.5..14 (% hrúbky drieku vzhľadom na stranu štvorca)
     headWidthPct: 36,                // 16..68 (% šírky základne trojuholníka vzhľadom na stranu štvorca)
 
-    // Farba šípky & Metrika pozadia štvorčekov
-    arrowColorMode: 'white',         // 'white' | 'auto-contrast' | 'custom'
-    arrowColor: '#ffffff',
+    // 2. Stredový horizont & Klin z rohu: geometrické vyjadrenie rýchlosti
+    horizonSpeedMode: 'shift',       // 'none' (50:50, rýchlosť iba farbou) | 'shift' (posun plochy) | 'stripes' (pruhy)
+    horizonShiftPct: 42,             // 0..72 (% posunu deliacej priamky od stredu podľa rýchlosti)
+    wedgeSpeedMode: 'none',          // 'none' | 'stripes'
+
+    // Farba grafiky (šípka / druhá plocha) + presný WCAG auto-kontrast
+    arrowColorMode: 'auto-contrast', // 'auto-contrast' | 'custom-invert' | 'palette-pair' | 'white' | 'custom'
+    arrowColor: '#16171a',
+
+    // Farba pozadia štvorčekov (riadená GPX metrikou + zgrupovanie)
     colorMetric: 'grade',            // 'grade' | 'ele' | 'speed' | 'hr' | 'curvature' | 'decel' | 'progress'
     invertColor: false,
     colorSmoothness: 100,            // 0..100 (% plynulosti prechodu; 0 % = tvrdé ploché zóny)
@@ -44,7 +59,15 @@ export function getDefaultMatrixParams() {
     colorGrouping: 0,                // 0..8 (zoskupovanie susedných buniek do súvislých blokov)
     colorBinMode: 'linear',          // 'linear' (reálne hodnoty) | 'quantile' (vyvážené zastúpenie)
 
-    // Paleta pozadia (predvolená inšpirovaná prílohou: tmavohnedá -> terakota -> okrová -> olivovo-béžová)
+    // Posuvné okno & animácia cez celú GPX trasu
+    windowSource: 'crop',            // 'crop' (orez z karty 01) | 'full' (celá GPX trasa)
+    windowPct: 100,                  // 5..100 (% dĺžky trasy viditeľnej naraz na formáte)
+    windowOffset: 0,                 // 0..100 (% posunu okna od štartu po cieľ)
+    animStepMode: 'smooth',          // 'smooth' (plynulá vlna po metroch) | 'cell-step' (skok po bunke)
+    animSpeed: 28,                   // 4..100 (% rýchlosti animácie)
+    animLoop: true,
+
+    // Paleta pozadia (predvolená: tmavohnedá -> terakota -> okrová -> olivovo-béžová)
     palette: 'custom',
     customColors: {
       bg: '#f3efe6',
@@ -71,7 +94,135 @@ function resolvePaletteStops(params) {
   return (DEFAULT_PALETTES[palKey] || DEFAULT_PALETTES.swiss).stops;
 }
 
-/** Vzorkuje bod GPX presne na zadanej vzdialenosti `targetM` (lineárna interpolácia) */
+/* ==========================================================================
+ * 1. PRESNÝ WCAG 2.1 sRGB KONTRAST & AUTO-INVERZIA
+ * ========================================================================== */
+function srgbChannelToLinear(c) {
+  const s = clamp(c, 0, 255) / 255;
+  return s <= 0.04045 ? (s / 12.92) : Math.pow((s + 0.055) / 1.055, 2.4);
+}
+
+function relativeLuminance(r, g, b) {
+  return 0.2126 * srgbChannelToLinear(r) + 0.7152 * srgbChannelToLinear(g) + 0.0722 * srgbChannelToLinear(b);
+}
+
+function wcagContrastRatio(rgb1, rgb2) {
+  const l1 = relativeLuminance(rgb1[0], rgb1[1], rgb1[2]);
+  const l2 = relativeLuminance(rgb2[0], rgb2[1], rgb2[2]);
+  const hi = Math.max(l1, l2);
+  const lo = Math.min(l1, l2);
+  return (hi + 0.05) / (lo + 0.05);
+}
+
+const RGB_WHITE = [255, 255, 255];
+const RGB_INK   = [18, 19, 22];
+
+function resolveForegroundRgb(bgRgb, mode, customRgb, stops, enabledStops, tCol) {
+  if (mode === 'white') return RGB_WHITE;
+  if (mode === 'custom') return customRgb;
+
+  if (mode === 'auto-contrast') {
+    const crW = wcagContrastRatio(bgRgb, RGB_WHITE);
+    const crB = wcagContrastRatio(bgRgb, RGB_INK);
+    return crB >= crW ? RGB_INK : RGB_WHITE;
+  }
+
+  if (mode === 'custom-invert') {
+    // Zachová zvolenú farbu tam, kde má čistý čitateľný kontrast; na splývajúcom podklade ju invertuje!
+    if (wcagContrastRatio(bgRgb, customRgb) >= 2.25) return customRgb;
+    const inv = [255 - customRgb[0], 255 - customRgb[1], 255 - customRgb[2]];
+    if (wcagContrastRatio(bgRgb, inv) >= 2.25) return inv;
+    const crW = wcagContrastRatio(bgRgb, RGB_WHITE);
+    const crB = wcagContrastRatio(bgRgb, RGB_INK);
+    return crB >= crW ? RGB_INK : RGB_WHITE;
+  }
+
+  if (mode === 'palette-pair') {
+    // Dvojtónový švajčiarsky režim: zoberie kontrastný náprotivok z aktívnej palety (min vs max uzol)
+    const oppT = tCol < 0.5 ? 1.0 : 0.0;
+    const cand = sampleColorStops(stops, enabledStops, oppT, false);
+    if (wcagContrastRatio(bgRgb, cand) >= 2.0) return cand;
+    const crW = wcagContrastRatio(bgRgb, RGB_WHITE);
+    const crB = wcagContrastRatio(bgRgb, RGB_INK);
+    return crB >= crW ? RGB_INK : RGB_WHITE;
+  }
+
+  return RGB_WHITE;
+}
+
+/* ==========================================================================
+ * 2. TELEMETRIA CELEJ TRASY / VÝREZU + GLOBÁLNA STABILNÁ NORMALIZÁCIA PRE ANIMÁCIU
+ * ========================================================================== */
+const fullTrackEnrichCache = new WeakMap();
+
+/** Doplní ľahkú krivosť a brzdenie Δv pre body celej trasy (raz na GPX, < 1 ms) */
+function ensureEnrichedPoints(pts) {
+  if (!pts || pts.length < 2) return pts || [];
+  // Ak už body majú nCurv a nDecel (activeCropped), použijeme ich priamo
+  if (typeof pts[0].nCurv === 'number' && typeof pts[0].nDecel === 'number') return pts;
+
+  const cached = fullTrackEnrichCache.get(pts);
+  if (cached) return cached;
+
+  const n = pts.length;
+  const out = new Array(n);
+  const angles = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    const a = pts[Math.max(0, i - 1)];
+    const b = pts[Math.min(n - 1, i + 1)];
+    angles[i] = Math.atan2((b.my ?? 0) - (a.my ?? 0), (b.mx ?? 0) - (a.mx ?? 0));
+  }
+
+  const curvs = new Float64Array(n);
+  const decels = new Float64Array(n);
+  let maxC = 0.001, maxD = 0.001;
+  let minS = Infinity, maxS = -Infinity, minG = Infinity, maxG = -Infinity;
+  let minE = Infinity, maxE = -Infinity, minH = Infinity, maxH = -Infinity;
+
+  for (let i = 0; i < n; i++) {
+    const p = pts[i];
+    if (i > 0) {
+      curvs[i] = Math.abs(wrapAngleDiff(angles[i] - angles[i - 1]));
+      const dv = (pts[i - 1].speed ?? 0) - (p.speed ?? 0);
+      const dd = Math.max(4, (p.distM ?? 0) - (pts[i - 1].distM ?? 0));
+      decels[i] = Math.max(0, dv / (dd * 0.05));
+    }
+    if (curvs[i] > maxC) maxC = curvs[i];
+    if (decels[i] > maxD) maxD = decels[i];
+    const spd = p.speed ?? 0, grd = p.grade ?? 0, ele = p.eleSmooth ?? p.ele ?? 0;
+    if (spd < minS) minS = spd; if (spd > maxS) maxS = spd;
+    if (grd < minG) minG = grd; if (grd > maxG) maxG = grd;
+    if (ele < minE) minE = ele; if (ele > maxE) maxE = ele;
+    if (p.hr !== null && p.hr !== undefined) {
+      if (p.hr < minH) minH = p.hr; if (p.hr > maxH) maxH = p.hr;
+    }
+  }
+
+  const spanS = Math.max(1, maxS - minS);
+  const spanG = Math.max(2, maxG - minG);
+  const spanE = Math.max(5, maxE - minE);
+  const spanH = Math.max(5, maxH - minH);
+
+  for (let i = 0; i < n; i++) {
+    const p = pts[i];
+    out[i] = {
+      ...p,
+      curv: curvs[i],
+      decel: decels[i],
+      nSpeed: clamp(((p.speed ?? 0) - minS) / spanS, 0, 1),
+      nGrade: clamp(((p.grade ?? 0) - minG) / spanG, 0, 1),
+      nEle: clamp(((p.eleSmooth ?? p.ele ?? 0) - minE) / spanE, 0, 1),
+      nHr: (p.hr !== null && p.hr !== undefined && isFinite(minH)) ? clamp((p.hr - minH) / spanH, 0, 1) : 0.5,
+      nCurv: clamp(Math.sqrt(curvs[i] / maxC), 0, 1),
+      nDecel: clamp(Math.sqrt(decels[i] / maxD), 0, 1)
+    };
+  }
+
+  fullTrackEnrichCache.set(pts, out);
+  return out;
+}
+
+/** Vzorkuje bod GPX presne na zadanej vzdialenosti `targetM` (binárne vyhľadávanie + interpolácia) */
 function samplePointAtDistance(points, targetM) {
   const n = points.length;
   if (n === 0) return null;
@@ -95,8 +246,6 @@ function samplePointAtDistance(points, targetM) {
     grade: lerp(a.grade ?? 0, b.grade ?? 0, f),
     eleSmooth: lerp(a.eleSmooth ?? a.ele ?? 0, b.eleSmooth ?? b.ele ?? 0, f),
     hr: (a.hr !== null && b.hr !== null) ? lerp(a.hr, b.hr, f) : (a.hr ?? b.hr ?? null),
-    curv: lerp(a.curv ?? 0, b.curv ?? 0, f),
-    decel: lerp(a.decel ?? 0, b.decel ?? 0, f),
     nSpeed: lerp(a.nSpeed ?? 0.5, b.nSpeed ?? 0.5, f),
     nGrade: lerp(a.nGrade ?? 0.5, b.nGrade ?? 0.5, f),
     nEle: lerp(a.nEle ?? 0.5, b.nEle ?? 0.5, f),
@@ -106,31 +255,108 @@ function samplePointAtDistance(points, targetM) {
   };
 }
 
-/** Rozdelí vybraný úsek GPX na `cellCount` rovnakých vzdialenostných segmentov a agreguje telemetriu */
-function buildMatrixTelemetryCells(points, cellCount, params) {
-  const n = points ? points.length : 0;
-  if (n < 2 || cellCount < 1) return { cells: [], metersPerCell: 0, minGrade: 0, maxGrade: 0, minSpeed: 0, maxSpeed: 0 };
+/** Globálne extrémy naprieč celým zdrojovým rozsahom (stabilné farby a uhly pri animácii bez preblikávania!) */
+function computeRangeExtrema(points, rangeStartM, rangeEndM) {
+  let minSpeed = Infinity, maxSpeed = -Infinity;
+  let minGrade = Infinity, maxGrade = -Infinity;
+  let maxPosGrade = 0, maxNegGrade = 0;
+  let minEle = Infinity, maxEle = -Infinity;
+  const samples = 240;
+  for (let i = 0; i <= samples; i++) {
+    const dm = lerp(rangeStartM, rangeEndM, i / samples);
+    const p = samplePointAtDistance(points, dm);
+    if (!p) continue;
+    const spd = p.speed ?? 0;
+    const grd = p.grade ?? 0;
+    const ele = p.eleSmooth ?? 0;
+    if (spd < minSpeed) minSpeed = spd;
+    if (spd > maxSpeed) maxSpeed = spd;
+    if (grd < minGrade) minGrade = grd;
+    if (grd > maxGrade) maxGrade = grd;
+    if (grd > maxPosGrade) maxPosGrade = grd;
+    if (grd < maxNegGrade) maxNegGrade = grd;
+    if (ele < minEle) minEle = ele;
+    if (ele > maxEle) maxEle = ele;
+  }
+  return {
+    minSpeed: isFinite(minSpeed) ? minSpeed : 0,
+    maxSpeed: isFinite(maxSpeed) ? maxSpeed : 30,
+    minGrade: isFinite(minGrade) ? minGrade : -5,
+    maxGrade: isFinite(maxGrade) ? maxGrade : 5,
+    maxPosGrade,
+    maxNegGrade,
+    minEle: isFinite(minEle) ? minEle : 0,
+    maxEle: isFinite(maxEle) ? maxEle : 100
+  };
+}
 
-  const startM = points[0].distM ?? 0;
-  const endM = points[n - 1].distM ?? startM;
-  const totalLenM = Math.max(1, endM - startM);
-  const segLenM = totalLenM / cellCount;
+/** Rozdelí aktívne posuvné okno GPX trasy na `cellCount` rovnakých vzdialenostných segmentov */
+function buildMatrixTelemetryCells(trackOrPoints, cellCount, params) {
+  let srcPoints = null;
+  let rangeStartM = 0;
+  let rangeEndM = 0;
+
+  if (Array.isArray(trackOrPoints)) {
+    srcPoints = ensureEnrichedPoints(trackOrPoints);
+    if (srcPoints.length >= 2) {
+      rangeStartM = srcPoints[0].distM ?? 0;
+      rangeEndM = srcPoints[srcPoints.length - 1].distM ?? rangeStartM;
+    }
+  } else if (trackOrPoints && Array.isArray(trackOrPoints.points)) {
+    const useFull = (params.windowSource === 'full');
+    if (useFull) {
+      srcPoints = ensureEnrichedPoints(trackOrPoints.points);
+      rangeStartM = srcPoints[0]?.distM ?? 0;
+      rangeEndM = srcPoints[srcPoints.length - 1]?.distM ?? rangeStartM;
+    } else if (trackOrPoints.activeCropped?.points?.length >= 2) {
+      srcPoints = trackOrPoints.activeCropped.points;
+      rangeStartM = srcPoints[0].distM ?? 0;
+      rangeEndM = srcPoints[srcPoints.length - 1].distM ?? rangeStartM;
+    } else {
+      srcPoints = ensureEnrichedPoints(trackOrPoints.points);
+      rangeStartM = clamp(trackOrPoints.cropStartM ?? 0, 0, trackOrPoints.totalDistM ?? 0);
+      rangeEndM = clamp(trackOrPoints.cropEndM ?? trackOrPoints.totalDistM ?? 0, rangeStartM + 10, trackOrPoints.totalDistM ?? (rangeStartM + 10));
+    }
+  }
+
+  const n = srcPoints ? srcPoints.length : 0;
+  if (n < 2 || cellCount < 1) {
+    return {
+      cells: [], metersPerCell: 0, minGrade: 0, maxGrade: 0, minSpeed: 0, maxSpeed: 0,
+      winStartM: 0, winEndM: 0, rangeStartM: 0, rangeEndM: 0
+    };
+  }
+
+  const sourceSpanM = Math.max(10, rangeEndM - rangeStartM);
+  const windowFrac = clamp(Number(params.windowPct ?? 100), 4, 100) / 100;
+  const windowLenM = Math.max(10, sourceSpanM * windowFrac);
+  const maxOffsetM = Math.max(0, sourceSpanM - windowLenM);
+  const segLenM = windowLenM / cellCount;
+
+  const offsetFrac = clamp(Number(params.windowOffset ?? 0), 0, 100) / 100;
+  let offsetM = offsetFrac * maxOffsetM;
+  if (params.animStepMode === 'cell-step' && segLenM > 0.5 && maxOffsetM > 0) {
+    offsetM = Math.min(maxOffsetM, Math.round(offsetM / segLenM) * segLenM);
+  }
+
+  const winStartM = rangeStartM + offsetM;
+  const winEndM = Math.min(rangeEndM, winStartM + windowLenM);
 
   const rawCells = new Array(cellCount);
-  const subSamples = 5;
+  const subSamples = 4;
 
   for (let k = 0; k < cellCount; k++) {
-    const d0 = startM + k * segLenM;
-    const d1 = startM + (k + 1) * segLenM;
-    const pStart = samplePointAtDistance(points, d0);
-    const pEnd = samplePointAtDistance(points, d1);
+    const d0 = winStartM + k * segLenM;
+    const d1 = winStartM + (k + 1) * segLenM;
+    const pStart = samplePointAtDistance(srcPoints, d0);
+    const pEnd = samplePointAtDistance(srcPoints, d1);
 
     let sumSpd = 0, sumGrd = 0, sumEle = 0, sumHr = 0, hrCnt = 0;
     let sumNS = 0, sumNG = 0, sumNE = 0, sumNH = 0, sumNC = 0, sumND = 0;
 
     for (let s = 0; s < subSamples; s++) {
       const dm = lerp(d0, d1, (s + 0.5) / subSamples);
-      const sp = samplePointAtDistance(points, dm);
+      const sp = samplePointAtDistance(srcPoints, dm);
       sumSpd += sp.speed ?? 0;
       sumGrd += sp.grade ?? 0;
       sumEle += sp.eleSmooth ?? 0;
@@ -144,7 +370,6 @@ function buildMatrixTelemetryCells(points, cellCount, params) {
     }
 
     const avgGradePoint = sumGrd / subSamples;
-    // Čistý fyzikálny sklon cez Δele / Δdist kombinovaný s priemerným bodovým sklonom
     const chordGrade = clamp((((pEnd.eleSmooth ?? 0) - (pStart.eleSmooth ?? 0)) / Math.max(2, segLenM)) * 100, -45, 45);
     const grade = lerp(avgGradePoint, chordGrade, 0.55);
 
@@ -160,11 +385,11 @@ function buildMatrixTelemetryCells(points, cellCount, params) {
       nHr: sumNH / subSamples,
       nCurv: sumNC / subSamples,
       nDecel: sumND / subSamples,
-      progress: cellCount > 1 ? k / (cellCount - 1) : 0
+      progress: clamp(((d0 + d1) * 0.5 - rangeStartM) / sourceSpanM, 0, 1)
     };
   }
 
-  // Voliteľné jemné vyhladenie sklonu medzi susednými štvorčekmi
+  // Voliteľné vyhladenie sklonu medzi susednými štvorčekmi
   const smRad = clamp(Math.round(params.gradeSmoothing ?? 1), 0, 4);
   if (smRad > 0 && cellCount > 2) {
     const smG = new Float64Array(cellCount);
@@ -182,22 +407,30 @@ function buildMatrixTelemetryCells(points, cellCount, params) {
     for (let k = 0; k < cellCount; k++) rawCells[k].grade = smG[k];
   }
 
-  // Extrémy naprieč bunkami pre presné namapovanie uhla (-90°..+90°) aj dĺžky trojuholníka (0..1)
-  let minSpeed = Infinity, maxSpeed = -Infinity;
-  let minGrade = Infinity, maxGrade = -Infinity;
-  let maxPosGrade = 0, maxNegGrade = 0;
-  let minEle = Infinity, maxEle = -Infinity;
-
-  for (let k = 0; k < cellCount; k++) {
-    const c = rawCells[k];
-    if (c.speed < minSpeed) minSpeed = c.speed;
-    if (c.speed > maxSpeed) maxSpeed = c.speed;
-    if (c.grade < minGrade) minGrade = c.grade;
-    if (c.grade > maxGrade) maxGrade = c.grade;
-    if (c.grade > maxPosGrade) maxPosGrade = c.grade;
-    if (c.grade < maxNegGrade) maxNegGrade = c.grade;
-    if (c.ele < minEle) minEle = c.ele;
-    if (c.ele > maxEle) maxEle = c.ele;
+  // Ak je aktívne posuvné okno (< 100 %), normalizujeme voči CELÉMU rozsahu trasy (nulové preblikávanie pri animácii!)
+  let minSpeed, maxSpeed, minGrade, maxGrade, maxPosGrade, maxNegGrade, minEle, maxEle;
+  if (windowFrac < 0.995) {
+    const ext = computeRangeExtrema(srcPoints, rangeStartM, rangeEndM);
+    minSpeed = ext.minSpeed; maxSpeed = ext.maxSpeed;
+    minGrade = ext.minGrade; maxGrade = ext.maxGrade;
+    maxPosGrade = ext.maxPosGrade; maxNegGrade = ext.maxNegGrade;
+    minEle = ext.minEle; maxEle = ext.maxEle;
+  } else {
+    minSpeed = Infinity; maxSpeed = -Infinity;
+    minGrade = Infinity; maxGrade = -Infinity;
+    maxPosGrade = 0; maxNegGrade = 0;
+    minEle = Infinity; maxEle = -Infinity;
+    for (let k = 0; k < cellCount; k++) {
+      const c = rawCells[k];
+      if (c.speed < minSpeed) minSpeed = c.speed;
+      if (c.speed > maxSpeed) maxSpeed = c.speed;
+      if (c.grade < minGrade) minGrade = c.grade;
+      if (c.grade > maxGrade) maxGrade = c.grade;
+      if (c.grade > maxPosGrade) maxPosGrade = c.grade;
+      if (c.grade < maxNegGrade) maxNegGrade = c.grade;
+      if (c.ele < minEle) minEle = c.ele;
+      if (c.ele > maxEle) maxEle = c.ele;
+    }
   }
 
   const speedSpan = Math.max(0.5, maxSpeed - minSpeed);
@@ -214,15 +447,12 @@ function buildMatrixTelemetryCells(points, cellCount, params) {
     c.gradeNorm = clamp((c.grade - minGrade) / gradeSpan, 0, 1);
     c.eleNorm = clamp((c.ele - minEle) / eleSpan, 0, 1);
 
-    // Výpočet uhla šípky v stupňoch: +90° = priamo nahor (najstrmšie stúpanie),
-    // 0° = vodorovne doprava (rovinka), -90° = priamo nadol (najprudší zjazd)
     let angleDeg = 0;
     if (angleMode === 'relative-full') {
       angleDeg = lerp(-90, 90, c.gradeNorm);
     } else if (angleMode === 'fixed-15') {
       angleDeg = clamp(c.grade / 15, -1, 1) * 90;
     } else {
-      // 'zero-horizontal': 0 % = vodorovne, najstrmšie stúpanie = +90°, najprudší zjazd = -90°
       if (c.grade >= 0) {
         angleDeg = maxPosGrade > 0.2 ? clamp(c.grade / posScale, 0, 1) * 90 : 0;
       } else {
@@ -238,11 +468,17 @@ function buildMatrixTelemetryCells(points, cellCount, params) {
     minGrade,
     maxGrade,
     minSpeed,
-    maxSpeed
+    maxSpeed,
+    winStartM,
+    winEndM,
+    rangeStartM,
+    rangeEndM
   };
 }
 
-/** Vyberie normalizovanú hodnotu [0..1] pre farbu pozadia bunky podľa zvolenej GPX metriky */
+/* ==========================================================================
+ * 3. ZGRUPOVANIE FARIEB & PLYNULOSŤ PRECHODU
+ * ========================================================================== */
 function resolveCellColorMetric(cell, metric, invert) {
   let v = 0.5;
   switch (metric) {
@@ -259,7 +495,6 @@ function resolveCellColorMetric(cell, metric, invert) {
   return invert ? (1 - v) : v;
 }
 
-/** Plynulá schodová kvantizácia: smoothness = 0 -> tvrdé ploché zóny, 1 -> plynulý gradient */
 function quantizeColorSmooth(t, groups, smoothness) {
   const tc = clamp(t, 0, 1);
   const M = Math.max(1, Math.round(groups));
@@ -292,7 +527,6 @@ function quantizeColorSmooth(t, groups, smoothness) {
   return clamp(level, 0, 1);
 }
 
-/** Kvantilové (percentilové) zoradenie buniek s korektným spriemerovaním zhodných hodnôt */
 function computeQuantileRanks(vals) {
   const n = vals.length;
   const ranks = new Float64Array(n);
@@ -314,7 +548,6 @@ function computeQuantileRanks(vals) {
   return ranks;
 }
 
-/** Pripraví finálne hodnoty tCol [0..1] pre všetky bunky vrátane zoskupovania, kvantilov a plynulosti */
 function buildCellColorValues(cells, params, activeStopCount) {
   const n = cells.length;
   const metric = params.colorMetric || 'grade';
@@ -325,7 +558,6 @@ function buildCellColorValues(cells, params, activeStopCount) {
     raw[i] = resolveCellColorMetric(cells[i], metric, invert);
   }
 
-  // 1. Voliteľné zoskupenie susedných buniek po trase (spája roztrúsené štvorčeky do farebných pásov)
   const grpRad = clamp(Math.round(params.colorGrouping ?? 0), 0, 8);
   let grouped = raw;
   if (grpRad > 0 && n > 2) {
@@ -341,22 +573,20 @@ function buildCellColorValues(cells, params, activeStopCount) {
       }
       grouped[i] = sum / Math.max(1e-6, wSum);
     }
-    // Pri čisto lineárnom delení zachováme plný kontrast [0..1] po vyhladení
-    let gMin = Infinity, gMax = -Infinity;
-    for (let i = 0; i < n; i++) {
-      if (grouped[i] < gMin) gMin = grouped[i];
-      if (grouped[i] > gMax) gMax = grouped[i];
-    }
-    if (gMax - gMin > 0.02) {
-      const invSpan = 1 / (gMax - gMin);
-      for (let i = 0; i < n; i++) grouped[i] = clamp((grouped[i] - gMin) * invSpan, 0, 1);
+    if ((params.windowPct ?? 100) >= 99.5) {
+      let gMin = Infinity, gMax = -Infinity;
+      for (let i = 0; i < n; i++) {
+        if (grouped[i] < gMin) gMin = grouped[i];
+        if (grouped[i] > gMax) gMax = grouped[i];
+      }
+      if (gMax - gMin > 0.02) {
+        const invSpan = 1 / (gMax - gMin);
+        for (let i = 0; i < n; i++) grouped[i] = clamp((grouped[i] - gMin) * invSpan, 0, 1);
+      }
     }
   }
 
-  // 2. Voliteľné kvantilové (vyvážené) rozdelenie farieb
   const mapped = (params.colorBinMode === 'quantile') ? computeQuantileRanks(grouped) : grouped;
-
-  // 3. Plynulosť prechodu (100 % = plynulý gradient, 0 % = ostré ploché skupiny)
   const requestedGroups = Math.round(Number(params.colorGroups ?? 0));
   const groups = requestedGroups >= 2 ? clamp(requestedGroups, 2, 12) : Math.max(1, activeStopCount);
   const smoothness = clamp(Number(params.colorSmoothness ?? 100) / 100, 0, 1);
@@ -368,10 +598,178 @@ function buildCellColorValues(cells, params, activeStopCount) {
   return out;
 }
 
+/* ==========================================================================
+ * 4. VYKRESLENIE 3 ŠTÝLOV BUNIEK (ŠÍPKA / STRED. HORIZONT / KLIN Z ROHU)
+ * ========================================================================== */
+
+/** Štýl 1: Vektorová šípka (rýchlosť -> dĺžka hrotu ALEBO pevný jednotný tvar) */
+function drawArrowGlyph(ctx, cx, cy, S, cell, params, fgFill) {
+  const canvasRad = (-cell.angleDeg * Math.PI) / 180;
+  const maxAxis = Math.max(Math.abs(Math.cos(canvasRad)), Math.abs(Math.sin(canvasRad)), 1e-6);
+  const halfLen = (S * 0.5) / maxAxis;
+  const totalLen = halfLen * 2;
+
+  const shapeMode = params.arrowShapeMode || 'speed';
+  let headFrac;
+  if (shapeMode === 'fixed') {
+    headFrac = clamp(Number(params.fixedHeadPct ?? 34), 10, 90) / 100;
+  } else {
+    const headMin = clamp(Number(params.headMinPct ?? 14), 6, 48) / 100;
+    const headMax = Math.max(headMin + 0.05, clamp(Number(params.headMaxPct ?? 80), 20, 94) / 100);
+    const speedCurve = clamp(Number(params.speedCurve ?? 1.0), 0.35, 3.0);
+    const vFactor = Math.pow(cell.speedNorm, speedCurve);
+    headFrac = lerp(headMin, headMax, vFactor);
+  }
+
+  const shaftFrac = clamp(Number(params.shaftPct ?? 4.5), 1.0, 18) / 100;
+  const headWidthFrac = clamp(Number(params.headWidthPct ?? 36), 12, 76) / 100;
+
+  const headLen = clamp(totalLen * headFrac, S * 0.08, totalLen * 0.96);
+  const shaftHalf = Math.max(0.6, (S * shaftFrac) * 0.5);
+  const headHalfW = Math.max(shaftHalf * 1.45, (S * headWidthFrac) * 0.5);
+
+  const xBack = -halfLen - S * 0.35;
+  const xTip = halfLen;
+  const xBase = xTip - headLen;
+
+  ctx.translate(cx, cy);
+  ctx.rotate(canvasRad);
+  ctx.fillStyle = fgFill;
+
+  ctx.beginPath();
+  if (xBase <= -halfLen + 0.5) {
+    ctx.moveTo(xTip, 0);
+    ctx.lineTo(xBase, -headHalfW);
+    ctx.lineTo(xBase, headHalfW);
+  } else {
+    ctx.moveTo(xBack, -shaftHalf);
+    ctx.lineTo(xBase, -shaftHalf);
+    ctx.lineTo(xBase, -headHalfW);
+    ctx.lineTo(xTip, 0);
+    ctx.lineTo(xBase, headHalfW);
+    ctx.lineTo(xBase, shaftHalf);
+    ctx.lineTo(xBack, shaftHalf);
+  }
+  ctx.closePath();
+  ctx.fill();
+}
+
+/** Štýl 2: Stredový horizont (50:50 delenie cez stred pod uhlom sklonu + voliteľný posun/pruhy podľa rýchlosti) */
+function drawHorizonGlyph(ctx, cx, cy, S, cell, params, fgFill) {
+  const canvasRad = (-cell.angleDeg * Math.PI) / 180;
+  const hMode = params.horizonSpeedMode || 'shift';
+  const speedCurve = clamp(Number(params.speedCurve ?? 1.0), 0.35, 3.0);
+  const vFactor = Math.pow(cell.speedNorm, speedCurve);
+
+  // V otočených súradniciach leží deliaca priamka vodorovne na y = lineY (dolná polrovina y >= lineY)
+  let lineY = 0;
+  if (hMode === 'shift') {
+    const shiftFrac = clamp(Number(params.horizonShiftPct ?? 42), 0, 75) / 100;
+    const maxOff = S * 0.44 * shiftFrac;
+    // Pomalý úsek -> nižšia hladina (lineY > 0), rýchly úsek -> vyššia masa plochy (lineY < 0)
+    lineY = lerp(maxOff, -maxOff, vFactor);
+  }
+
+  const extent = S * 1.6;
+  ctx.translate(cx, cy);
+  ctx.rotate(canvasRad);
+  ctx.fillStyle = fgFill;
+
+  if (hMode === 'stripes') {
+    // Rytmus paralelných pruhov pod líniou horizontu: pomalé = 1 plný blok, rýchle = 2 až 4 pásy
+    const bands = 1 + Math.round(vFactor * 3);
+    if (bands <= 1) {
+      ctx.fillRect(-extent, 0, extent * 2, extent);
+    } else {
+      const span = S * 0.72;
+      const pitch = span / bands;
+      const barH = pitch * 0.56;
+      for (let b = 0; b < bands; b++) {
+        ctx.fillRect(-extent, b * pitch, extent * 2, barH);
+      }
+      // Zvyšok za pásmi necháme prázdny, aby vynikol rytmus pruhov
+    }
+  } else {
+    ctx.fillRect(-extent, lineY, extent * 2, extent - lineY + S * 0.2);
+  }
+}
+
+/** Štýl 3: Klin z rohu (rovinka = prázdna, stúpanie rastie z ľavého dolného rohu, zjazd z pravého dolného rohu) */
+function drawCornerWedgeGlyph(ctx, x0, y0, cw, ch, cell, params, fgFill) {
+  const absDeg = Math.abs(cell.angleDeg);
+  if (absDeg < 0.35) return; // Čistá rovinka -> prázdny štvorček (100 % podľa ukážky!)
+
+  const isClimb = cell.angleDeg >= 0;
+  const x1 = x0 + cw;
+  const y1 = y0 + ch;
+  const rad = (clamp(absDeg, 0, 90) * Math.PI) / 180;
+
+  ctx.fillStyle = fgFill;
+
+  const traceWedge = (angleRad) => {
+    ctx.beginPath();
+    if (angleRad >= Math.PI * 0.499) {
+      ctx.rect(x0, y0, cw, ch);
+      return;
+    }
+    const t = Math.tan(angleRad);
+    if (isClimb) {
+      // Stúpanie: kotva v ľavom dolnom rohu (x0, y1), lúč smeruje hore-doprava `/`
+      ctx.moveTo(x0, y1);
+      ctx.lineTo(x1, y1);
+      if (t <= ch / Math.max(1, cw)) {
+        ctx.lineTo(x1, y1 - cw * t);
+      } else {
+        ctx.lineTo(x1, y0);
+        ctx.lineTo(x0 + ch / t, y0);
+      }
+    } else {
+      // Zjazd: zrkadlovo kotva v pravom dolnom rohu (x1, y1), lúč smeruje hore-doľava `\`
+      ctx.moveTo(x1, y1);
+      ctx.lineTo(x0, y1);
+      if (t <= ch / Math.max(1, cw)) {
+        ctx.lineTo(x0, y1 - cw * t);
+      } else {
+        ctx.lineTo(x0, y0);
+        ctx.lineTo(x1 - ch / t, y0);
+      }
+    }
+    ctx.closePath();
+  };
+
+  if (params.wedgeSpeedMode === 'stripes') {
+    const speedCurve = clamp(Number(params.speedCurve ?? 1.0), 0.35, 3.0);
+    const vFactor = Math.pow(cell.speedNorm, speedCurve);
+    const bands = 1 + Math.round(vFactor * 3);
+    if (bands <= 1) {
+      traceWedge(rad);
+      ctx.fill();
+      return;
+    }
+    // Orez na klin a vykreslenie čistých paralelných pruhov podľa rýchlosti
+    traceWedge(rad);
+    ctx.clip();
+    const cx = x0 + cw * 0.5;
+    const cy = y0 + ch * 0.5;
+    const S = Math.max(cw, ch);
+    const canvasRad = (-cell.angleDeg * Math.PI) / 180;
+    ctx.translate(cx, cy);
+    ctx.rotate(canvasRad);
+    const pitch = (S * 1.15) / bands;
+    const barH = pitch * 0.58;
+    for (let b = -bands; b <= bands; b++) {
+      ctx.fillRect(-S * 1.4, b * pitch, S * 2.8, barH);
+    }
+  } else {
+    traceWedge(rad);
+    ctx.fill();
+  }
+}
+
 /**
- * Vykreslí celú štvorčekovú maticu s telemetrickými šípkami priamo na 2D kontext (náhľad aj ostrý B1).
+ * Hlavná vykresľovacia funkcia vrstvy Štvorčeková matica (náhľad, 60fps animácia aj ostrý B1).
  */
-export function drawMatrixLayerToCtx(ctx, W, H, points, layer, showFooter = false) {
+export function drawMatrixLayerToCtx(ctx, W, H, trackOrPoints, layer, showFooter = false) {
   const params = { ...getDefaultMatrixParams(), ...(layer.params || {}) };
   const cols = clamp(Math.round(params.cols ?? 10), 3, 40);
   const marginPct = clamp(Number(params.marginPct ?? 0), 0, 22) / 100;
@@ -390,9 +788,12 @@ export function drawMatrixLayerToCtx(ctx, W, H, points, layer, showFooter = fals
   const originX = (W - gridW) * 0.5;
   const originY = padPx + (availH - gridH) * 0.5;
 
-  const meta = buildMatrixTelemetryCells(points, totalCells, params);
+  const meta = buildMatrixTelemetryCells(trackOrPoints, totalCells, params);
   if (meta.cells.length === 0) {
-    return { cols, rows, totalCells, metersPerCell: 0, minGrade: 0, maxGrade: 0 };
+    return {
+      cols, rows, totalCells, metersPerCell: 0, minGrade: 0, maxGrade: 0,
+      winStartM: 0, winEndM: 0, rangeStartM: 0, rangeEndM: 0
+    };
   }
 
   const stops = resolvePaletteStops(params);
@@ -400,14 +801,9 @@ export function drawMatrixLayerToCtx(ctx, W, H, points, layer, showFooter = fals
   const activeStopCount = Math.max(1, enabledStops.filter(Boolean).length);
   const cellColorsT = buildCellColorValues(meta.cells, params, activeStopCount);
   const readOrder = params.readOrder || 'ltr-rows';
-
-  const headMin = clamp(Number(params.headMinPct ?? 14), 6, 48) / 100;
-  const headMax = Math.max(headMin + 0.05, clamp(Number(params.headMaxPct ?? 80), 20, 94) / 100);
-  const speedCurve = clamp(Number(params.speedCurve ?? 1.0), 0.35, 3.0);
-  const shaftFrac = clamp(Number(params.shaftPct ?? 4.5), 1.0, 18) / 100;
-  const headWidthFrac = clamp(Number(params.headWidthPct ?? 36), 12, 76) / 100;
-  const arrowMode = params.arrowColorMode || 'white';
-  const customArrowCol = params.arrowColor || '#ffffff';
+  const cellStyle = params.cellStyle || 'arrow';
+  const fgMode = params.arrowColorMode || 'auto-contrast';
+  const customFgRgb = hexToRgb(params.arrowColor || '#16171a');
 
   const op = clamp((layer.opacity ?? 100) / 100, 0, 1);
   const blend = layer.blendMode || 'source-over';
@@ -419,7 +815,6 @@ export function drawMatrixLayerToCtx(ctx, W, H, points, layer, showFooter = fals
   for (let k = 0; k < totalCells; k++) {
     const cell = meta.cells[k];
 
-    // Mapovanie poradového čísla segmentu k na bunku (col, row)
     let col, row;
     if (readOrder === 'snake') {
       row = Math.floor(k / cols);
@@ -433,7 +828,7 @@ export function drawMatrixLayerToCtx(ctx, W, H, points, layer, showFooter = fals
       col = k % cols;
     }
 
-    // Presné zaokrúhlenie spoločných hrán susedných štvorčekov -> NULOVÉ medzery a švy v akomkoľvek DPI!
+    // Presné zaokrúhlenie spoločných hrán susedných štvorčekov -> NULOVÉ medzery a švy v akomkoľvek DPI
     const x0 = Math.round(originX + col * cellSize);
     const x1 = Math.round(originX + (col + 1) * cellSize);
     const y0 = Math.round(originY + row * cellSize);
@@ -444,72 +839,34 @@ export function drawMatrixLayerToCtx(ctx, W, H, points, layer, showFooter = fals
     const cy = y0 + ch * 0.5;
     const S = Math.min(cw, ch);
 
-    // 1. Pozadie štvorčeka riadené GPX metrikou (vrátane zgrupovania a plynulosti prechodu)
+    // 1. Pozadie štvorčeka riadené GPX metrikou
     const tCol = cellColorsT[k];
-    const rgb = sampleColorStops(stops, enabledStops, tCol, false);
-    const bgR = Math.round(rgb[0]);
-    const bgG = Math.round(rgb[1]);
-    const bgB = Math.round(rgb[2]);
+    const bgRgb = sampleColorStops(stops, enabledStops, tCol, false);
+    const bgR = Math.round(bgRgb[0]);
+    const bgG = Math.round(bgRgb[1]);
+    const bgB = Math.round(bgRgb[2]);
 
     ctx.fillStyle = `rgb(${bgR},${bgG},${bgB})`;
     ctx.fillRect(x0, y0, cw, ch);
 
-    // 2. Farba šípky
-    let arrowFill = '#ffffff';
-    if (arrowMode === 'custom') {
-      arrowFill = customArrowCol;
-    } else if (arrowMode === 'auto-contrast') {
-      const lum = (0.299 * bgR + 0.587 * bgG + 0.114 * bgB) / 255;
-      arrowFill = lum > 0.62 ? '#16171a' : '#ffffff';
-    }
+    // 2. Farba popredia (šípka / horizont / klin) s presným WCAG auto-kontrastom
+    const fgRgb = resolveForegroundRgb([bgR, bgG, bgB], fgMode, customFgRgb, stops, enabledStops, tCol);
+    const fgFill = `rgb(${Math.round(fgRgb[0])},${Math.round(fgRgb[1])},${Math.round(fgRgb[2])})`;
 
-    // 3. Variabilná vektorová šípka presne od zadnej po prednú hranu štvorčeka (orezaná na bunku)
-    const canvasRad = (-cell.angleDeg * Math.PI) / 180;
-    const cosA = Math.cos(canvasRad);
-    const sinA = Math.sin(canvasRad);
-    const maxAxis = Math.max(Math.abs(cosA), Math.abs(sinA), 1e-6);
-
-    // Exaktná vzdialenosť zo stredu štvorca k okraju v smere šípky
-    const halfLen = (S * 0.5) / maxAxis;
-    const totalLen = halfLen * 2;
-
-    // Rýchlosť -> dĺžka trojuholníka (krátky pri nízkej rýchlosti, dlhý pri vysokej)
-    const vFactor = Math.pow(cell.speedNorm, speedCurve);
-    const headLen = clamp(totalLen * lerp(headMin, headMax, vFactor), S * 0.08, totalLen * 0.96);
-    const shaftHalf = Math.max(0.6, (S * shaftFrac) * 0.5);
-    const headHalfW = Math.max(shaftHalf * 1.45, (S * headWidthFrac) * 0.5);
-
-    const xBack = -halfLen - S * 0.35; // Presah do clipu zaručí ostrý rez presne na hrane štvorca pri každom uhle
-    const xTip = halfLen;
-    const xBase = xTip - headLen;
-
+    // 3. Geometria bunky orezaná presne na hranice štvorčeka
     ctx.save();
     ctx.beginPath();
     ctx.rect(x0, y0, cw, ch);
     ctx.clip();
 
-    ctx.translate(cx, cy);
-    ctx.rotate(canvasRad);
-    ctx.fillStyle = arrowFill;
-
-    ctx.beginPath();
-    if (xBase <= -halfLen + 0.5) {
-      // Extrémne dlhý trojuholník zaberá celú dĺžku bunky
-      ctx.moveTo(xTip, 0);
-      ctx.lineTo(xBase, -headHalfW);
-      ctx.lineTo(xBase, headHalfW);
+    if (cellStyle === 'horizon') {
+      drawHorizonGlyph(ctx, cx, cy, S, cell, params, fgFill);
+    } else if (cellStyle === 'corner-wedge') {
+      drawCornerWedgeGlyph(ctx, x0, y0, cw, ch, cell, params, fgFill);
     } else {
-      // Jeden spojitý 7-bodový polygón (driek + trojuholníkový hrot bez akéhokoľvek švu)
-      ctx.moveTo(xBack, -shaftHalf);
-      ctx.lineTo(xBase, -shaftHalf);
-      ctx.lineTo(xBase, -headHalfW);
-      ctx.lineTo(xTip, 0);
-      ctx.lineTo(xBase, headHalfW);
-      ctx.lineTo(xBase, shaftHalf);
-      ctx.lineTo(xBack, shaftHalf);
+      drawArrowGlyph(ctx, cx, cy, S, cell, params, fgFill);
     }
-    ctx.closePath();
-    ctx.fill();
+
     ctx.restore();
   }
 
@@ -523,24 +880,32 @@ export function drawMatrixLayerToCtx(ctx, W, H, points, layer, showFooter = fals
     minGrade: meta.minGrade,
     maxGrade: meta.maxGrade,
     minSpeed: meta.minSpeed,
-    maxSpeed: meta.maxSpeed
+    maxSpeed: meta.maxSpeed,
+    winStartM: meta.winStartM,
+    winEndM: meta.winEndM,
+    rangeStartM: meta.rangeStartM,
+    rangeEndM: meta.rangeEndM
   };
 }
 
-/** Synchrónny render na samostatné plátno (pre náhľadovú cache, B1 aj ZIP/PSD export) */
-export function renderMatrixLayerToCanvas(layer, points, W, H, showFooter = false) {
-  const outCanvas = document.createElement('canvas');
-  outCanvas.width = W;
-  outCanvas.height = H;
+/** Synchrónny render na samostatné plátno (podporuje reuseCanvas pre 60fps animáciu bez alokácie pamäte!) */
+export function renderMatrixLayerToCanvas(layer, trackOrPoints, W, H, showFooter = false, reuseCanvas = null) {
+  const outCanvas = reuseCanvas || document.createElement('canvas');
+  if (outCanvas.width !== W || outCanvas.height !== H) {
+    outCanvas.width = W;
+    outCanvas.height = H;
+  }
+  const ctx = outCanvas.getContext('2d');
+  ctx.clearRect(0, 0, W, H);
   const cleanLayer = { ...layer, opacity: 100, blendMode: 'source-over' };
-  const meta = drawMatrixLayerToCtx(outCanvas.getContext('2d'), W, H, points, cleanLayer, showFooter);
+  const meta = drawMatrixLayerToCtx(ctx, W, H, trackOrPoints, cleanLayer, showFooter);
   return { canvas: outCanvas, ...meta };
 }
 
 export const matrixLayerPlugin = {
   id: 'matrix',
-  name: 'Štvorčeková matica (Šípky GPX)',
-  description: 'Bezškárová mriežka štvorčekov s variabilnými telemetrickými šípkami (sklon → uhol, rýchlosť → dĺžka hrotu)',
+  name: 'Štvorčeková matica (Šípky & Horizont)',
+  description: 'Bezškárová mriežka štvorčekov — variabilné šípky, stredový horizont, klin z rohu & animácia',
   order: 35,
   params: [],
   renderToCanvas: renderMatrixLayerToCanvas

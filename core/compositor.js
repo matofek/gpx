@@ -17,7 +17,7 @@ import { renderBleedLayerToCanvas } from '../modules/layers/bleed-layer.js?v=2.1
 import { renderPowderLayerToCanvas, renderPowderLayerAsync } from '../modules/layers/powder-layer.js?v=2.13';
 import { renderShapesLayerToCanvas, renderShapesLayerAsync } from '../modules/layers/shapes-layer.js?v=2.13';
 import { renderOpticLayerToCanvas, renderOpticLayerAsync, drawOpticReticle, computeOpticSourceBounds } from '../modules/layers/optic-layer.js?v=2.14.2';
-import { renderMatrixLayerToCanvas, drawMatrixLayerToCtx } from '../modules/layers/matrix-layer.js?v=2.15.1';
+import { renderMatrixLayerToCanvas, drawMatrixLayerToCtx } from '../modules/layers/matrix-layer.js?v=2.16';
 import { renderVectorLayerToCtx } from '../modules/layers/vector-renderer.js?v=2.13';
 import { buildZipBlob, encodeCanvasToPsdLayer, buildPsdBlob, triggerBlobDownload } from './layered-export.js?v=2.13';
 import {
@@ -717,19 +717,32 @@ export class Compositor {
           if (onStatus) onStatus(null);
         }
       } else if (layer.type === 'matrix') {
-        const track = this.gpxStore.getById(layer.params?.trackId);
-        const { points } = this.gpxStore.project(track?.id, this.W, this.H, showFooter);
+        const track = this.gpxStore.getById(layer.params?.trackId) || this.gpxStore.getActive();
         const key = `${this.W}x${this.H}|${showFooter ? 1 : 0}|${track?.id}|${track?.cropStartM}|${track?.cropEndM}|${track?.curveSmooth}|${JSON.stringify(layer.params || {})}`;
         const cached = this.matrixCache.get(layer.id);
         if (!cached || cached.key !== key) {
           if (onStatus) onStatus('Generujem štvorčekovú maticu GPX...');
-          const res = renderMatrixLayerToCanvas(layer, points, this.W, this.H, showFooter);
+          const res = renderMatrixLayerToCanvas(layer, track, this.W, this.H, showFooter, cached?.canvas || null);
           this.lastMatrixMeta = res;
           this.matrixCache.set(layer.id, { key, ...res });
           if (onStatus) onStatus(null);
         }
       }
     }
+  }
+
+  /** Rýchly 60fps re-render matice bez alokácie nového plátna (pre animáciu posuvného okna) */
+  updateMatrixLayerFast(layerId) {
+    const layer = this.layerStack.getById(layerId);
+    if (!layer || layer.type !== 'matrix') return null;
+    const showFooter = this.hasFooterMargin();
+    const track = this.gpxStore.getById(layer.params?.trackId) || this.gpxStore.getActive();
+    const cached = this.matrixCache.get(layer.id);
+    const key = `${this.W}x${this.H}|${showFooter ? 1 : 0}|${track?.id}|${track?.cropStartM}|${track?.cropEndM}|${track?.curveSmooth}|${JSON.stringify(layer.params || {})}`;
+    const res = renderMatrixLayerToCanvas(layer, track, this.W, this.H, showFooter, cached?.canvas || null);
+    this.lastMatrixMeta = res;
+    this.matrixCache.set(layer.id, { key, ...res });
+    return res;
   }
 
   /**
@@ -1577,9 +1590,8 @@ export class Compositor {
           releaseCanvas(sCvs);
           hasNonPaperUnderlay = true;
         } else if (layer.type === 'matrix') {
-          const track = this.gpxStore.getById(layer.params?.trackId);
-          const { points } = this.gpxStore.project(track?.id, simW, simH, showFooter);
-          drawMatrixLayerToCtx(simCtx, simW, simH, points, layer, showFooter);
+          const track = this.gpxStore.getById(layer.params?.trackId) || this.gpxStore.getActive();
+          drawMatrixLayerToCtx(simCtx, simW, simH, track, layer, showFooter);
           hasNonPaperUnderlay = true;
         } else if (layer.type === 'optic') {
           let opticUnderlay = simCanvas;
@@ -1744,7 +1756,7 @@ export class Compositor {
           if (layer.type === 'vector') {
             drawVectorLayer(fctx, dim.outW, dim.outH, this.gpxStore.project(track?.id, dim.outW, dim.outH, showFooter).points, layer, darkBg);
           } else if (layer.type === 'matrix') {
-            drawMatrixLayerToCtx(fctx, dim.outW, dim.outH, this.gpxStore.project(track?.id, dim.outW, dim.outH, showFooter).points, layer, showFooter);
+            drawMatrixLayerToCtx(fctx, dim.outW, dim.outH, track || this.gpxStore.getActive(), layer, showFooter);
           } else if (layer.type === 'footer') {
             drawFooterLayer(fctx, dim.outW, dim.outH, track, this.gpxStore.transform, primarySlit, layer, darkBg);
           }
@@ -1945,13 +1957,11 @@ export class Compositor {
           hasNonPaperUnderlay = true;
           await pushLayerOutput(sCvs, layerMeta);
         } else if (layer.type === 'matrix') {
-          const track = this.gpxStore.getById(layer.params?.trackId);
-          const simPts = this.gpxStore.project(track?.id, simW, simH, showFooter).points;
-          drawMatrixLayerToCtx(compCtx, simW, simH, simPts, layer, showFooter);
+          const track = this.gpxStore.getById(layer.params?.trackId) || this.gpxStore.getActive();
+          drawMatrixLayerToCtx(compCtx, simW, simH, track, layer, showFooter);
           hasNonPaperUnderlay = true;
 
-          const outPts = (outW === simW && outH === simH) ? simPts : this.gpxStore.project(track?.id, outW, outH, showFooter).points;
-          const mRes = renderMatrixLayerToCanvas(layer, outPts, outW, outH, showFooter);
+          const mRes = renderMatrixLayerToCanvas(layer, track, outW, outH, showFooter);
           await pushLayerOutput(mRes.canvas, layerMeta);
         } else if (layer.type === 'optic') {
           let opticUnderlay = compCanvas;

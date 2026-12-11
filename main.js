@@ -7,10 +7,10 @@ import { bus, EVENTS } from './core/events.js';
 import { registry } from './core/registry.js';
 import { saveStoredTracks, loadStoredTracks, clearStoredTracks, savePrefs, loadPrefs } from './core/persistence.js';
 import { gpxStore, parseGpxXml, buildFullTrack } from './core/gpx-store.js?v=2.13';
-import { layerStack, BLEND_MODES, LAYER_TYPE_META } from './core/layer-stack.js?v=2.15.1';
+import { layerStack, BLEND_MODES, LAYER_TYPE_META } from './core/layer-stack.js?v=2.16';
 import { stepSlitSimulation, updateBladeEdgeMask } from './core/slit-engine.js?v=2.13';
 import { getScannerMaxCursor } from './core/slit-geometry.js';
-import { Compositor, getExportDimensions } from './core/compositor.js?v=2.15.1';
+import { Compositor, getExportDimensions } from './core/compositor.js?v=2.16';
 import { buildSchemaControls } from './core/ui-builder.js';
 
 import { register as regImpasto } from './modules/brushes/impasto.js';
@@ -27,7 +27,7 @@ import { register as regBleed, bleedLayerPlugin } from './modules/layers/bleed-l
 import { register as regPowder, powderLayerPlugin } from './modules/layers/powder-layer.js?v=2.13';
 import { register as regShapes, getDefaultShapesParams } from './modules/layers/shapes-layer.js?v=2.13';
 import { register as regOptic, getDefaultOpticParams, resolveOpticGeometry } from './modules/layers/optic-layer.js?v=2.14.2';
-import { register as regMatrix, getDefaultMatrixParams } from './modules/layers/matrix-layer.js?v=2.15.1';
+import { register as regMatrix, getDefaultMatrixParams } from './modules/layers/matrix-layer.js?v=2.16';
 import { getDefaultVectorParams } from './modules/layers/vector-renderer.js?v=2.13';
 import { HistoryManager } from './core/history.js?v=2.13';
 import { loadCustomFontFile, ensureLayerFontsLoaded } from './core/font-manager.js?v=2.13';
@@ -52,6 +52,10 @@ const app = {
   isExporting: false,
   isPickingGazeTarget: false,
   isPlacingOptic: false,
+  matrixPlaying: false,
+  matrixAnimLayerId: null,
+  matrixRecording: false,
+  matrixRecorder: null,
   cancelExportFlag: false,
   viewZoom: 1.0,
   viewPanX: 0,
@@ -272,9 +276,118 @@ function setOpticPlaceMode(active) {
 }
 
 function updatePlayButton() {
+  const selLyr = layerStack.getSelected();
+  if (selLyr && selLyr.type === 'matrix') {
+    el.btnPlayPause.textContent = (app.matrixPlaying && app.matrixAnimLayerId === selLyr.id) ? '⏸ Pauza' : '▶ Spustiť';
+    return;
+  }
   const { entry } = getActiveSlitPair();
   const finished = entry?.isGaze ? !!entry.isFinished : !!entry?.sim?.isFinished;
   el.btnPlayPause.textContent = app.isPlaying ? '⏸ Pauza' : (finished ? '↺ Znova' : '▶ Spustiť');
+}
+
+
+function stopMatrixAnimation(silent = false) {
+  app.matrixPlaying = false;
+  if (app.matrixRecording && app.matrixRecorder && app.matrixRecorder.state !== 'inactive') {
+    try { app.matrixRecorder.stop(); } catch (_e) {}
+  }
+  const btn = document.getElementById('btnMatAnimPlay');
+  if (btn) {
+    btn.textContent = '▶ Prehrať trasu';
+    btn.classList.remove('active');
+  }
+  const recBtn = document.getElementById('btnMatAnimRec');
+  if (recBtn && !app.matrixRecording) {
+    recBtn.textContent = '● Nahrať WebM';
+    recBtn.classList.remove('danger');
+  }
+  if (!silent) updatePlayButton();
+}
+
+function toggleMatrixAnimation(layer) {
+  if (!layer || layer.type !== 'matrix') return;
+  const p = layer.params;
+  if ((p.windowPct ?? 100) >= 99.5) {
+    p.windowSource = 'full';
+    p.windowPct = 22;
+    p.windowOffset = 0;
+    renderLayerInspector();
+    compositor.updateMatrixLayerFast(layer.id);
+    compositor.composeToDisplay(displayCtx, true);
+    showToast('Aktivované posuvné okno (22 % celej trasy) pre animáciu.');
+  }
+  if (app.matrixPlaying && app.matrixAnimLayerId === layer.id) {
+    stopMatrixAnimation();
+    return;
+  }
+  app.isPlaying = false;
+  app.matrixAnimLayerId = layer.id;
+  if ((p.windowOffset ?? 0) >= 99.5) p.windowOffset = 0;
+  app.matrixPlaying = true;
+  const btn = document.getElementById('btnMatAnimPlay');
+  if (btn) { btn.textContent = '⏸ Pauza'; btn.classList.add('active'); }
+  updatePlayButton();
+}
+
+function toggleMatrixVideoRecord(layer) {
+  if (!layer || layer.type !== 'matrix') return;
+  if (app.matrixRecording) {
+    stopMatrixAnimation();
+    return;
+  }
+  if (typeof MediaRecorder === 'undefined' || typeof el.displayCanvas.captureStream !== 'function') {
+    showToast('Prehliadač nepodporuje natívne nahrávanie Canvas videa (MediaRecorder).');
+    return;
+  }
+  const p = layer.params;
+  if ((p.windowPct ?? 100) >= 99.5) {
+    p.windowSource = 'full';
+    p.windowPct = 22;
+  }
+  p.windowOffset = 0;
+  compositor.updateMatrixLayerFast(layer.id);
+  compositor.composeToDisplay(displayCtx, false);
+
+  const mimeCandidates = ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm'];
+  const mimeType = mimeCandidates.find(m => MediaRecorder.isTypeSupported(m)) || '';
+  const stream = el.displayCanvas.captureStream(30);
+  const chunks = [];
+  const recorder = mimeType
+    ? new MediaRecorder(stream, { mimeType, videoBitsPerSecond: 10000000 })
+    : new MediaRecorder(stream);
+
+  recorder.ondataavailable = (ev) => { if (ev.data && ev.data.size > 0) chunks.push(ev.data); };
+  recorder.onstop = () => {
+    app.matrixRecording = false;
+    app.matrixRecorder = null;
+    stream.getTracks().forEach(t => t.stop());
+    const recBtn = document.getElementById('btnMatAnimRec');
+    if (recBtn) { recBtn.textContent = '● Nahrať WebM'; recBtn.classList.remove('danger'); }
+    if (chunks.length > 0) {
+      const blob = new Blob(chunks, { type: mimeType || 'video/webm' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `strbina-matica-${slugify(gpxStore.getActive()?.name || 'trasa')}.webm`;
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 6000);
+      showToast('Video slučka uložená (.webm).');
+    }
+  };
+
+  app.matrixRecorder = recorder;
+  app.matrixRecording = true;
+  app.isPlaying = false;
+  app.matrixAnimLayerId = layer.id;
+  app.matrixPlaying = true;
+  recorder.start(100);
+
+  const recBtn = document.getElementById('btnMatAnimRec');
+  if (recBtn) { recBtn.textContent = '■ Zastaviť & uložiť'; recBtn.classList.add('danger'); }
+  const playBtn = document.getElementById('btnMatAnimPlay');
+  if (playBtn) { playBtn.textContent = '⏸ Pauza'; playBtn.classList.add('active'); }
+  showToast('Nahrávam animáciu matice (WebM)... Po dojazde na 100 % sa video samo uloží.');
 }
 
 function syncHudFromActiveSlit() {
@@ -1357,38 +1470,54 @@ function renderMatrixInspector(layer) {
   if (!Array.isArray(p.enabledStops) || p.enabledStops.length !== 4) p.enabledStops = [true, true, true, true];
 
   const formatMetaText = (m) => {
-    if (!m || !m.totalCells) return 'Bezškárová matica štvorčekov s telemetrickými šípkami';
+    if (!m || !m.totalCells) return 'Bezškárová matica štvorčekov s telemetrickými tvarmi';
     const stepStr = m.metersPerCell >= 1000
       ? `${(m.metersPerCell / 1000).toFixed(2)} km / bunka`
       : `${Math.round(m.metersPerCell)} m / bunka`;
     const gMin = Number(m.minGrade ?? 0).toFixed(1);
     const gMax = Number(m.maxGrade ?? 0).toFixed(1);
-    return `${m.cols} × ${m.rows} = ${m.totalCells} štvorčekov · ${stepStr} · sklon ${gMin}% až +${gMax}%`;
+    let winStr = '';
+    if ((p.windowPct ?? 100) < 99.5 && m.rangeEndM > m.rangeStartM) {
+      winStr = ` · okno ${(m.winStartM / 1000).toFixed(1)}–${(m.winEndM / 1000).toFixed(1)} km`;
+    }
+    return `${m.cols} × ${m.rows} = ${m.totalCells} štvorčekov · ${stepStr} · sklon ${gMin}% až +${gMax}%${winStr}`;
   };
 
   const triggerUpdate = () => {
-    compositor.invalidateLayer(layer.id);
-    refreshDisplayPreservingSlits({ refreshLiveSliceIfUncommitted: false }).then(() => {
-      const st = document.getElementById('matrixMetaStatus');
-      const m = compositor.matrixCache.get(layer.id) || compositor.lastMatrixMeta;
-      if (st && m) st.textContent = formatMetaText(m);
-    });
+    const m = compositor.updateMatrixLayerFast(layer.id);
+    compositor.composeToDisplay(displayCtx, true);
+    const st = document.getElementById('matrixMetaStatus');
+    if (st && m) st.textContent = formatMetaText(m);
   };
-  const triggerDebounced = debounce(triggerUpdate, 45);
+  const triggerDebounced = debounce(triggerUpdate, 24);
 
   const meta = compositor.matrixCache.get(layer.id) || compositor.lastMatrixMeta;
+  const style = p.cellStyle || 'arrow';
+  const isArrow = style === 'arrow';
+  const isHorizon = style === 'horizon';
+  const isWedge = style === 'corner-wedge';
+  const isCustomFg = (p.arrowColorMode === 'custom' || p.arrowColorMode === 'custom-invert');
+  const isPlayingThis = app.matrixPlaying && app.matrixAnimLayerId === layer.id;
 
-  // Sekcia A: Matica štvorčekov (bez medzier) & Mapovanie sklonu na uhol
+  // Sekcia A: Štýl bunky, Matica štvorčekov & Sklon -> Uhol
   const secA = document.createElement('div');
   secA.className = 'section';
   secA.innerHTML = `
     <div class="section-head">
-      <span class="section-title">Matica štvorčekov &amp; Sklon → Uhol</span>
+      <span class="section-title">Štýl bunky &amp; Matica štvorčekov</span>
       <button id="btnRefreshMatrix" class="sm">↺ Prepočítať</button>
     </div>
     <div class="mono-small" id="matrixMetaStatus" style="margin-bottom:8px; line-height:1.38;">${escapeHtml(formatMetaText(meta))}</div>
     <div class="control-group">
-      <label class="control-label" style="display:block; margin-bottom:4px;">GPX trasa (rešpektuje orez z karty 01)</label>
+      <label class="control-label" style="display:block; margin-bottom:4px;">Grafický štýl štvorčeka</label>
+      <select id="matCellStyle">
+        <option value="arrow" ${isArrow ? 'selected' : ''}>1. Šípka (variabilná alebo pevný tvar)</option>
+        <option value="horizon" ${isHorizon ? 'selected' : ''}>2. Stredový horizont (50:50 / posun plochy)</option>
+        <option value="corner-wedge" ${isWedge ? 'selected' : ''}>3. Klin z rohu (rastúca hmota kopca)</option>
+      </select>
+    </div>
+    <div class="control-group">
+      <label class="control-label" style="display:block; margin-bottom:4px;">GPX trasa</label>
       <select id="matTrackSel">${buildTrackSelectorHtml(p.trackId)}</select>
     </div>
     <div class="control-group">
@@ -1408,10 +1537,10 @@ function renderMatrixInspector(layer) {
       </select>
     </div>
     <div class="control-group control-divider">
-      <label class="control-label" style="display:block; margin-bottom:4px;">Prepočet sklonu GPX na uhol šípky</label>
+      <label class="control-label" style="display:block; margin-bottom:4px;">Prepočet sklonu GPX na uhol</label>
       <select id="matAngleMode">
         <option value="zero-horizontal" ${(p.angleMode || 'zero-horizontal') === 'zero-horizontal' ? 'selected' : ''}>0 % = vodorovne · max stúpanie ↑ · max zjazd ↓</option>
-        <option value="relative-full" ${p.angleMode === 'relative-full' ? 'selected' : ''}>Roztiahnuť celý výrez (min ↓ až max ↑)</option>
+        <option value="relative-full" ${p.angleMode === 'relative-full' ? 'selected' : ''}>Roztiahnuť celý rozsah (min ↓ až max ↑)</option>
         <option value="fixed-15" ${p.angleMode === 'fixed-15' ? 'selected' : ''}>Pevná mierka (±15 % = kolmo ↑ / ↓)</option>
       </select>
     </div>
@@ -1423,6 +1552,13 @@ function renderMatrixInspector(layer) {
   el.layerInspector.appendChild(secA);
 
   secA.querySelector('#btnRefreshMatrix').addEventListener('click', triggerUpdate);
+  secA.querySelector('#matCellStyle').addEventListener('change', (e) => {
+    p.cellStyle = e.target.value;
+    if ((p.cellStyle === 'horizon' || p.cellStyle === 'corner-wedge') && p.arrowColorMode === 'white') {
+      p.arrowColorMode = 'palette-pair';
+    }
+    renderLayerInspector(); triggerUpdate();
+  });
   secA.querySelector('#matTrackSel').addEventListener('change', (e) => { p.trackId = e.target.value || null; triggerUpdate(); });
   secA.querySelector('#matCols').addEventListener('input', (e) => { p.cols = +e.target.value; secA.querySelector('#matColsVal').textContent = `${p.cols}`; triggerDebounced(); });
   secA.querySelector('#matMargin').addEventListener('input', (e) => { p.marginPct = +e.target.value; secA.querySelector('#matMarginVal').textContent = `${p.marginPct}%`; triggerDebounced(); });
@@ -1430,48 +1566,95 @@ function renderMatrixInspector(layer) {
   secA.querySelector('#matAngleMode').addEventListener('change', (e) => { p.angleMode = e.target.value; triggerUpdate(); });
   secA.querySelector('#matSmooth').addEventListener('input', (e) => { p.gradeSmoothing = +e.target.value; secA.querySelector('#matSmoothVal').textContent = `${p.gradeSmoothing}`; triggerDebounced(); });
 
-  // Sekcia B: Tvar šípky (Rýchlosť -> Dĺžka trojuholníka) & Proporcie
+  // Sekcia B: Tvar prvku (Šípka / Horizont / Klin) & WCAG Auto-kontrast farby
   const secB = document.createElement('div');
   secB.className = 'section';
   secB.innerHTML = `
-    <div class="section-head"><span class="section-title">Tvar šípky (Rýchlosť → Dĺžka hrotu)</span></div>
-    <div class="control-group">
-      <div class="control-row"><label class="control-label">Krátky hrot (najnižšia rýchlosť)</label><span class="control-val" id="matHMinVal">${p.headMinPct}%</span></div>
-      <input type="range" id="matHMin" min="8" max="40" step="1" value="${p.headMinPct}" />
+    <div class="section-head"><span class="section-title">${isArrow ? 'Tvar šípky &amp; WCAG Kontrast' : (isHorizon ? 'Horizont &amp; Geometria rýchlosti' : 'Klin z rohu &amp; WCAG Kontrast')}</span></div>
+
+    <div id="matArrowOpts" class="${isArrow ? '' : 'hidden'}">
+      <div class="control-group">
+        <label class="control-label" style="display:block; margin-bottom:4px;">Tvar šípky riadi</label>
+        <select id="matArrowShapeMode">
+          <option value="speed" ${(p.arrowShapeMode || 'speed') === 'speed' ? 'selected' : ''}>Rýchlosť (krátky ↔ dlhý trojuholník)</option>
+          <option value="fixed" ${p.arrowShapeMode === 'fixed' ? 'selected' : ''}>Pevný jednotný tvar (rýchlosť nechaj na farbu)</option>
+        </select>
+      </div>
+      <div id="matArrowFixedWrap" class="${p.arrowShapeMode === 'fixed' ? '' : 'hidden'}">
+        <div class="control-group">
+          <div class="control-row"><label class="control-label">Dĺžka jednotného hrotu</label><span class="control-val" id="matFixHeadVal">${p.fixedHeadPct ?? 34}%</span></div>
+          <input type="range" id="matFixHead" min="12" max="82" step="1" value="${p.fixedHeadPct ?? 34}" />
+        </div>
+      </div>
+      <div id="matArrowSpeedWrap" class="${p.arrowShapeMode === 'fixed' ? 'hidden' : ''}">
+        <div class="control-group">
+          <div class="control-row"><label class="control-label">Krátky hrot (najnižšia rýchlosť)</label><span class="control-val" id="matHMinVal">${p.headMinPct}%</span></div>
+          <input type="range" id="matHMin" min="8" max="40" step="1" value="${p.headMinPct}" />
+        </div>
+        <div class="control-group">
+          <div class="control-row"><label class="control-label">Dlhý hrot (najvyššia rýchlosť)</label><span class="control-val" id="matHMaxVal">${p.headMaxPct}%</span></div>
+          <input type="range" id="matHMax" min="40" max="92" step="1" value="${p.headMaxPct}" />
+        </div>
+      </div>
+      <div class="control-group">
+        <div class="control-row"><label class="control-label">Hrúbka drieku (% štvorčeka)</label><span class="control-val" id="matShaftVal">${Number(p.shaftPct).toFixed(1)}%</span></div>
+        <input type="range" id="matShaft" min="1.5" max="14" step="0.5" value="${p.shaftPct}" />
+      </div>
+      <div class="control-group">
+        <div class="control-row"><label class="control-label">Šírka základne trojuholníka</label><span class="control-val" id="matHeadWVal">${p.headWidthPct}%</span></div>
+        <input type="range" id="matHeadW" min="16" max="68" step="1" value="${p.headWidthPct}" />
+      </div>
     </div>
-    <div class="control-group">
-      <div class="control-row"><label class="control-label">Dlhý hrot (najvyššia rýchlosť)</label><span class="control-val" id="matHMaxVal">${p.headMaxPct}%</span></div>
-      <input type="range" id="matHMax" min="40" max="92" step="1" value="${p.headMaxPct}" />
+
+    <div id="matHorizonOpts" class="${isHorizon ? '' : 'hidden'}">
+      <div class="control-group">
+        <label class="control-label" style="display:block; margin-bottom:4px;">Ako prejaviť rýchlosť v horizonte</label>
+        <select id="matHorizonSpdMode">
+          <option value="shift" ${(p.horizonSpeedMode || 'shift') === 'shift' ? 'selected' : ''}>Posun plochy podľa rýchlosti (pomer plôch)</option>
+          <option value="none" ${p.horizonSpeedMode === 'none' ? 'selected' : ''}>Iba farbou (čistých 50 : 50 cez stred)</option>
+          <option value="stripes" ${p.horizonSpeedMode === 'stripes' ? 'selected' : ''}>Rytmus paralelných pruhov (1–4 pásy)</option>
+        </select>
+      </div>
+      <div class="control-group ${(p.horizonSpeedMode || 'shift') === 'shift' ? '' : 'hidden'}" id="matHorizonShiftWrap">
+        <div class="control-row"><label class="control-label">Rozsah posunu deliacej čiary</label><span class="control-val" id="matHorShiftVal">${p.horizonShiftPct ?? 42}%</span></div>
+        <input type="range" id="matHorShift" min="0" max="72" step="2" value="${p.horizonShiftPct ?? 42}" />
+      </div>
     </div>
-    <div class="control-group">
+
+    <div id="matWedgeOpts" class="${isWedge ? '' : 'hidden'}">
+      <div class="control-group">
+        <label class="control-label" style="display:block; margin-bottom:4px;">Ako prejaviť rýchlosť v kline</label>
+        <select id="matWedgeSpdMode">
+          <option value="none" ${(p.wedgeSpeedMode || 'none') === 'none' ? 'selected' : ''}>Iba farbou (čistý plný klin z rohu)</option>
+          <option value="stripes" ${p.wedgeSpeedMode === 'stripes' ? 'selected' : ''}>Rytmus paralelných pruhov v kline</option>
+        </select>
+      </div>
+    </div>
+
+    <div class="control-group ${(isArrow && p.arrowShapeMode === 'fixed') || (isHorizon && p.horizonSpeedMode === 'none') || (isWedge && (p.wedgeSpeedMode || 'none') === 'none') ? 'hidden' : ''}">
       <div class="control-row"><label class="control-label">Citlivosť rýchlosti (krivka)</label><span class="control-val" id="matSpdCurveVal">${Number(p.speedCurve).toFixed(2)}×</span></div>
       <input type="range" id="matSpdCurve" min="0.4" max="2.5" step="0.05" value="${p.speedCurve}" />
     </div>
+
     <div class="control-group control-divider">
-      <div class="control-row"><label class="control-label">Hrúbka drieku (% štvorčeka)</label><span class="control-val" id="matShaftVal">${Number(p.shaftPct).toFixed(1)}%</span></div>
-      <input type="range" id="matShaft" min="1.5" max="14" step="0.5" value="${p.shaftPct}" />
-    </div>
-    <div class="control-group">
-      <div class="control-row"><label class="control-label">Šírka základne trojuholníka</label><span class="control-val" id="matHeadWVal">${p.headWidthPct}%</span></div>
-      <input type="range" id="matHeadW" min="16" max="68" step="1" value="${p.headWidthPct}" />
-    </div>
-    <div class="control-group control-divider">
-      <div class="control-row">
-        <label class="control-label">Farba šípky</label>
-        <select id="matArrowColMode" style="width:155px;">
-          <option value="white" ${(p.arrowColorMode || 'white') === 'white' ? 'selected' : ''}>Čistá biela</option>
-          <option value="auto-contrast" ${p.arrowColorMode === 'auto-contrast' ? 'selected' : ''}>Auto kontrast (čierna/biela)</option>
-          <option value="custom" ${p.arrowColorMode === 'custom' ? 'selected' : ''}>Vlastná farba</option>
-        </select>
-      </div>
-      <div class="control-row ${p.arrowColorMode === 'custom' ? '' : 'hidden'}" id="matArrowColRow" style="margin-top:6px;">
-        <label class="control-label">Odtieň šípky</label>
-        <input type="color" id="matArrowColInp" value="${p.arrowColor || '#ffffff'}" style="width:48px;height:24px;" />
+      <label class="control-label" style="display:block; margin-bottom:4px;">Farba grafiky (${isArrow ? 'šípka' : 'druhá plocha'})</label>
+      <select id="matArrowColMode">
+        <option value="auto-contrast" ${(p.arrowColorMode || 'auto-contrast') === 'auto-contrast' ? 'selected' : ''}>Auto kontrast (presný WCAG čierna / biela)</option>
+        <option value="custom-invert" ${p.arrowColorMode === 'custom-invert' ? 'selected' : ''}>Vlastná farba + auto-inverzia (čierna na čiernej → biela)</option>
+        <option value="palette-pair" ${p.arrowColorMode === 'palette-pair' ? 'selected' : ''}>Kontrastná dvojica z aktívnej palety</option>
+        <option value="white" ${p.arrowColorMode === 'white' ? 'selected' : ''}>Vždy čistá biela</option>
+        <option value="custom" ${p.arrowColorMode === 'custom' ? 'selected' : ''}>Pevná vlastná farba (bez inverzie)</option>
+      </select>
+      <div class="control-row ${isCustomFg ? '' : 'hidden'}" id="matArrowColRow" style="margin-top:6px;">
+        <label class="control-label">Zvolená farba grafiky</label>
+        <input type="color" id="matArrowColInp" value="${p.arrowColor || '#16171a'}" style="width:48px;height:24px;" />
       </div>
     </div>
   `;
   el.layerInspector.appendChild(secB);
 
+  secB.querySelector('#matArrowShapeMode').addEventListener('change', (e) => { p.arrowShapeMode = e.target.value; renderLayerInspector(); triggerUpdate(); });
+  secB.querySelector('#matFixHead').addEventListener('input', (e) => { p.fixedHeadPct = +e.target.value; secB.querySelector('#matFixHeadVal').textContent = `${p.fixedHeadPct}%`; triggerDebounced(); });
   secB.querySelector('#matHMin').addEventListener('input', (e) => {
     p.headMinPct = +e.target.value;
     if (p.headMaxPct < p.headMinPct + 8) { p.headMaxPct = p.headMinPct + 8; secB.querySelector('#matHMax').value = p.headMaxPct; secB.querySelector('#matHMaxVal').textContent = `${p.headMaxPct}%`; }
@@ -1482,17 +1665,91 @@ function renderMatrixInspector(layer) {
     if (p.headMinPct > p.headMaxPct - 8) { p.headMinPct = p.headMaxPct - 8; secB.querySelector('#matHMin').value = p.headMinPct; secB.querySelector('#matHMinVal').textContent = `${p.headMinPct}%`; }
     secB.querySelector('#matHMaxVal').textContent = `${p.headMaxPct}%`; triggerDebounced();
   });
-  secB.querySelector('#matSpdCurve').addEventListener('input', (e) => { p.speedCurve = +e.target.value; secB.querySelector('#matSpdCurveVal').textContent = `${p.speedCurve.toFixed(2)}×`; triggerDebounced(); });
   secB.querySelector('#matShaft').addEventListener('input', (e) => { p.shaftPct = +e.target.value; secB.querySelector('#matShaftVal').textContent = `${p.shaftPct.toFixed(1)}%`; triggerDebounced(); });
   secB.querySelector('#matHeadW').addEventListener('input', (e) => { p.headWidthPct = +e.target.value; secB.querySelector('#matHeadWVal').textContent = `${p.headWidthPct}%`; triggerDebounced(); });
+  secB.querySelector('#matHorizonSpdMode').addEventListener('change', (e) => { p.horizonSpeedMode = e.target.value; renderLayerInspector(); triggerUpdate(); });
+  secB.querySelector('#matHorShift').addEventListener('input', (e) => { p.horizonShiftPct = +e.target.value; secB.querySelector('#matHorShiftVal').textContent = `${p.horizonShiftPct}%`; triggerDebounced(); });
+  secB.querySelector('#matWedgeSpdMode').addEventListener('change', (e) => { p.wedgeSpeedMode = e.target.value; renderLayerInspector(); triggerUpdate(); });
+  secB.querySelector('#matSpdCurve').addEventListener('input', (e) => { p.speedCurve = +e.target.value; secB.querySelector('#matSpdCurveVal').textContent = `${p.speedCurve.toFixed(2)}×`; triggerDebounced(); });
   secB.querySelector('#matArrowColMode').addEventListener('change', (e) => {
     p.arrowColorMode = e.target.value;
-    secB.querySelector('#matArrowColRow').classList.toggle('hidden', p.arrowColorMode !== 'custom');
+    secB.querySelector('#matArrowColRow').classList.toggle('hidden', p.arrowColorMode !== 'custom' && p.arrowColorMode !== 'custom-invert');
     triggerUpdate();
   });
   secB.querySelector('#matArrowColInp').addEventListener('input', (e) => { p.arrowColor = e.target.value; triggerDebounced(); });
 
-  // Sekcia C: Farba pozadia štvorčekov riadená GPX metrikou + 5-farebná paleta
+  // Sekcia C: Animácia posuvného okna celej trasy
+  const secAnim = document.createElement('div');
+  secAnim.className = 'section';
+  secAnim.innerHTML = `
+    <div class="section-head">
+      <span class="section-title">Animácia posuvného okna</span>
+      <span class="mono-small">${(p.windowPct ?? 100) < 99.5 ? 'AKTÍVNE OKNO' : 'STATICKÁ'}</span>
+    </div>
+    <div class="control-group">
+      <label class="control-label" style="display:block; margin-bottom:4px;">Rozsah trasy pre posuvné okno</label>
+      <select id="matWinSrc">
+        <option value="crop" ${(p.windowSource || 'crop') === 'crop' ? 'selected' : ''}>Vybraný orez (z karty 01 GPX)</option>
+        <option value="full" ${p.windowSource === 'full' ? 'selected' : ''}>Celá GPX trasa (prehrať celú jazdu)</option>
+      </select>
+    </div>
+    <div class="control-group">
+      <div class="control-row"><label class="control-label">Šírka okna na formáte (100% = celá naraz)</label><span class="control-val" id="matWinPctVal">${p.windowPct ?? 100}%</span></div>
+      <input type="range" id="matWinPct" min="5" max="100" step="1" value="${p.windowPct ?? 100}" />
+    </div>
+    <div class="control-group ${(p.windowPct ?? 100) >= 99.5 ? 'hidden' : ''}" id="matWinOffWrap">
+      <div class="control-row"><label class="control-label">Poloha okna na trase</label><span class="control-val" id="matWinOffVal">${Number(p.windowOffset ?? 0).toFixed(1)}%</span></div>
+      <input type="range" id="matWinOff" min="0" max="100" step="0.1" value="${p.windowOffset ?? 0}" />
+    </div>
+    <div class="grid-2" style="margin-bottom:8px;">
+      <div class="control-group">
+        <label class="control-label" style="display:block; margin-bottom:4px;">Štýl pohybu</label>
+        <select id="matAnimStep">
+          <option value="smooth" ${(p.animStepMode || 'smooth') === 'smooth' ? 'selected' : ''}>Plynulá vlna (po metroch)</option>
+          <option value="cell-step" ${p.animStepMode === 'cell-step' ? 'selected' : ''}>Krokový posun (po bunke)</option>
+        </select>
+      </div>
+      <div class="control-group">
+        <div class="control-row"><label class="control-label">Rýchlosť</label><span class="control-val" id="matAnimSpdVal">${p.animSpeed ?? 28}%</span></div>
+        <input type="range" id="matAnimSpd" min="4" max="100" step="2" value="${p.animSpeed ?? 28}" />
+      </div>
+    </div>
+    <label class="check-row" style="margin-bottom:8px;"><input type="checkbox" id="matAnimLoop" ${p.animLoop !== false ? 'checked' : ''} />Opakovať v nekonečnej slučke</label>
+    <div style="display:flex; gap:6px; flex-wrap:wrap;">
+      <button type="button" id="btnMatAnimPlay" class="primary ${isPlayingThis ? 'active' : ''}" style="flex:1;">${isPlayingThis ? '⏸ Pauza' : '▶ Prehrať trasu'}</button>
+      <button type="button" id="btnMatAnimReset" title="Vrátiť okno na začiatok (0 %)">↺</button>
+      <button type="button" id="btnMatAnimRec" class="${app.matrixRecording ? 'danger' : ''}" title="Nahrať prejazd trasy priamo do videa .webm">${app.matrixRecording ? '■ Uložiť' : '● Nahrať WebM'}</button>
+    </div>
+  `;
+  el.layerInspector.appendChild(secAnim);
+
+  secAnim.querySelector('#matWinSrc').addEventListener('change', (e) => { p.windowSource = e.target.value; triggerUpdate(); });
+  secAnim.querySelector('#matWinPct').addEventListener('input', (e) => {
+    p.windowPct = +e.target.value;
+    secAnim.querySelector('#matWinPctVal').textContent = `${p.windowPct}%`;
+    secAnim.querySelector('#matWinOffWrap').classList.toggle('hidden', p.windowPct >= 99.5);
+    triggerUpdate();
+  });
+  secAnim.querySelector('#matWinOff').addEventListener('input', (e) => {
+    p.windowOffset = +e.target.value;
+    secAnim.querySelector('#matWinOffVal').textContent = `${p.windowOffset.toFixed(1)}%`;
+    triggerUpdate();
+  });
+  secAnim.querySelector('#matAnimStep').addEventListener('change', (e) => { p.animStepMode = e.target.value; triggerUpdate(); });
+  secAnim.querySelector('#matAnimSpd').addEventListener('input', (e) => { p.animSpeed = +e.target.value; secAnim.querySelector('#matAnimSpdVal').textContent = `${p.animSpeed}%`; });
+  secAnim.querySelector('#matAnimLoop').addEventListener('change', (e) => { p.animLoop = e.target.checked; });
+  secAnim.querySelector('#btnMatAnimPlay').addEventListener('click', () => toggleMatrixAnimation(layer));
+  secAnim.querySelector('#btnMatAnimReset').addEventListener('click', () => {
+    p.windowOffset = 0;
+    const offEl = document.getElementById('matWinOff');
+    const valEl = document.getElementById('matWinOffVal');
+    if (offEl) offEl.value = '0';
+    if (valEl) valEl.textContent = '0.0%';
+    triggerUpdate();
+  });
+  secAnim.querySelector('#btnMatAnimRec').addEventListener('click', () => toggleMatrixVideoRecord(layer));
+
+  // Sekcia D: Farba pozadia štvorčekov riadená GPX metrikou + zgrupovanie + 5-farebná paleta
   const secC = document.createElement('div');
   secC.className = 'section';
   const cc = p.customColors;
@@ -1503,8 +1760,8 @@ function renderMatrixInspector(layer) {
       <label class="control-label" style="display:block; margin-bottom:4px;">Farbu pozadia štvorčeka riadi</label>
       <select id="matColorMetric">
         <option value="grade" ${(p.colorMetric || 'grade') === 'grade' ? 'selected' : ''}>Sklon terénu (%)</option>
-        <option value="ele" ${p.colorMetric === 'ele' ? 'selected' : ''}>Nadmorská výška (m)</option>
         <option value="speed" ${p.colorMetric === 'speed' ? 'selected' : ''}>Rýchlosť (GPX km/h)</option>
+        <option value="ele" ${p.colorMetric === 'ele' ? 'selected' : ''}>Nadmorská výška (m)</option>
         <option value="hr" ${p.colorMetric === 'hr' ? 'selected' : ''}>Srdcový tep (HR bpm)</option>
         <option value="curvature" ${p.colorMetric === 'curvature' ? 'selected' : ''}>Krivosť zákrut</option>
         <option value="decel" ${p.colorMetric === 'decel' ? 'selected' : ''}>Brzdné zóny (Δv)</option>
@@ -2605,7 +2862,7 @@ function updateExportInfoUI() {
 
 async function runExportPng() {
   if (app.isExporting) return;
-  app.isPlaying = false; updatePlayButton(); app.isExporting = true; app.cancelExportFlag = false;
+  stopMatrixAnimation(true); app.isPlaying = false; updatePlayButton(); app.isExporting = true; app.cancelExportFlag = false;
   el.renderOverlay.classList.remove('hidden'); el.btnCancelRender.classList.remove('hidden');
   el.renderStatusText.textContent = 'Pripravujem B1 export (Web Worker)...'; el.renderBarFill.style.width = '3%';
   updateHud();
@@ -2624,7 +2881,7 @@ async function runExportPng() {
 
 async function runExportLayered(mode = 'zip') {
   if (app.isExporting) return;
-  app.isPlaying = false; updatePlayButton(); app.isExporting = true; app.cancelExportFlag = false;
+  stopMatrixAnimation(true); app.isPlaying = false; updatePlayButton(); app.isExporting = true; app.cancelExportFlag = false;
   el.renderOverlay.classList.remove('hidden'); el.btnCancelRender.classList.remove('hidden');
   el.renderStatusText.textContent = mode === 'psd' ? 'Pripravujem natívne PSD s vrstvami...' : 'Pripravujem ZIP s PNG vrstvami...';
   el.renderBarFill.style.width = '3%';
@@ -2887,6 +3144,42 @@ function animate(now) {
   const dt = Math.min(0.06, Math.max(0.004, (now - lastFrameTime) / 1000));
   lastFrameTime = now;
 
+  if (app.matrixPlaying && !app.isExporting) {
+    const mLayer = layerStack.getById(app.matrixAnimLayerId);
+    if (!mLayer || mLayer.type !== 'matrix' || !mLayer.visible) {
+      stopMatrixAnimation();
+    } else {
+      const p = mLayer.params;
+      const pctPerSec = lerp(1.6, 26.0, clamp((p.animSpeed ?? 28) / 100, 0, 1));
+      let nextOff = (p.windowOffset ?? 0) + pctPerSec * dt;
+      if (nextOff >= 100) {
+        if (p.animLoop !== false && !app.matrixRecording) {
+          nextOff = nextOff % 100;
+        } else {
+          nextOff = 100;
+          p.windowOffset = nextOff;
+          compositor.updateMatrixLayerFast(mLayer.id);
+          compositor.composeToDisplay(displayCtx, !app.matrixRecording);
+          stopMatrixAnimation();
+        }
+      }
+      if (app.matrixPlaying) {
+        p.windowOffset = nextOff;
+        const m = compositor.updateMatrixLayerFast(mLayer.id);
+        compositor.composeToDisplay(displayCtx, !app.matrixRecording);
+        const offEl = document.getElementById('matWinOff');
+        const valEl = document.getElementById('matWinOffVal');
+        if (offEl) offEl.value = String(nextOff);
+        if (valEl) valEl.textContent = `${nextOff.toFixed(1)}%`;
+        const st = document.getElementById('matrixMetaStatus');
+        if (st && m && m.rangeEndM > m.rangeStartM) {
+          const stepStr = m.metersPerCell >= 1000 ? `${(m.metersPerCell / 1000).toFixed(2)} km / bunka` : `${Math.round(m.metersPerCell)} m / bunka`;
+          st.textContent = `${m.cols} × ${m.rows} = ${m.totalCells} štvorčekov · ${stepStr} · okno ${(m.winStartM / 1000).toFixed(1)}–${(m.winEndM / 1000).toFixed(1)} km`;
+        }
+      }
+    }
+  }
+
   if (app.isPlaying && !app.isInstantRendering && !app.isExporting) {
     const { layer, entry } = getActiveSlitPair();
     if (layer && entry && entry.isGaze && !entry.isFinished) {
@@ -3076,6 +3369,11 @@ function bindEvents() {
   // Play / Pauza — pokračuje presne v aktívnej vrstve Štrbina; ak bola dokončená alebo je liveSlice, začne od 0
   el.btnPlayPause.addEventListener('click', async () => {
     if (app.isExporting || app.isInstantRendering) return;
+    const selLyr = layerStack.getSelected();
+    if (selLyr && selLyr.type === 'matrix' && selLyr.visible) {
+      toggleMatrixAnimation(selLyr);
+      return;
+    }
     const { layer, entry } = getActiveSlitPair();
     if (!layer) { showToast('Pridaj najprv vrstvu Štrbina.'); return; }
     if (!layer.visible) layerStack.update(layer.id, { visible: true }, true);
