@@ -7,10 +7,10 @@ import { bus, EVENTS } from './core/events.js';
 import { registry } from './core/registry.js';
 import { saveStoredTracks, loadStoredTracks, clearStoredTracks, savePrefs, loadPrefs } from './core/persistence.js';
 import { gpxStore, parseGpxXml, buildFullTrack } from './core/gpx-store.js?v=2.13';
-import { layerStack, BLEND_MODES, LAYER_TYPE_META } from './core/layer-stack.js?v=2.14.2';
+import { layerStack, BLEND_MODES, LAYER_TYPE_META } from './core/layer-stack.js?v=2.15';
 import { stepSlitSimulation, updateBladeEdgeMask } from './core/slit-engine.js?v=2.13';
 import { getScannerMaxCursor } from './core/slit-geometry.js';
-import { Compositor, getExportDimensions } from './core/compositor.js?v=2.14.2';
+import { Compositor, getExportDimensions } from './core/compositor.js?v=2.15';
 import { buildSchemaControls } from './core/ui-builder.js';
 
 import { register as regImpasto } from './modules/brushes/impasto.js';
@@ -27,6 +27,7 @@ import { register as regBleed, bleedLayerPlugin } from './modules/layers/bleed-l
 import { register as regPowder, powderLayerPlugin } from './modules/layers/powder-layer.js?v=2.13';
 import { register as regShapes, getDefaultShapesParams } from './modules/layers/shapes-layer.js?v=2.13';
 import { register as regOptic, getDefaultOpticParams, resolveOpticGeometry } from './modules/layers/optic-layer.js?v=2.14.2';
+import { register as regMatrix, getDefaultMatrixParams } from './modules/layers/matrix-layer.js?v=2.15';
 import { getDefaultVectorParams } from './modules/layers/vector-renderer.js?v=2.13';
 import { HistoryManager } from './core/history.js?v=2.13';
 import { loadCustomFontFile, ensureLayerFontsLoaded } from './core/font-manager.js?v=2.13';
@@ -39,7 +40,7 @@ regImpasto(registry); regStretch(registry); regToner(registry);
 regMagnet(registry); regWetInk(registry);
 regIves(registry); regRadialToner(registry);
 regAngledLinear(registry); regNormalArc(registry);
-regTerrain(registry); regBleed(registry); regPowder(registry); regShapes(registry); regOptic(registry); regGaze(registry);
+regTerrain(registry); regBleed(registry); regPowder(registry); regShapes(registry); regOptic(registry); regMatrix(registry); regGaze(registry);
 
 const app = {
   aspect: 'b1-portrait',
@@ -791,6 +792,7 @@ function renderLayerInspector() {
   else if (layer.type === 'powder') renderPowderInspector(layer);
   else if (layer.type === 'shapes') renderShapesInspector(layer);
   else if (layer.type === 'optic') renderOpticInspector(layer);
+  else if (layer.type === 'matrix') renderMatrixInspector(layer);
   else if (layer.type === 'image') renderImageInspector(layer);
   else if (layer.type === 'paper') renderPaperInspector(layer);
   else if (layer.type === 'vector') renderVectorInspector(layer);
@@ -1345,6 +1347,230 @@ function renderSlitInspector(layer) {
 
 
 
+
+
+function renderMatrixInspector(layer) {
+  if (!layer.params) layer.params = {};
+  mergeDefaultsInPlace(layer.params, getDefaultMatrixParams());
+  const p = layer.params;
+  if (!p.customColors) p.customColors = { ...getDefaultMatrixParams().customColors };
+  if (!Array.isArray(p.enabledStops) || p.enabledStops.length !== 4) p.enabledStops = [true, true, true, true];
+
+  const formatMetaText = (m) => {
+    if (!m || !m.totalCells) return 'Bezškárová matica štvorčekov s telemetrickými šípkami';
+    const stepStr = m.metersPerCell >= 1000
+      ? `${(m.metersPerCell / 1000).toFixed(2)} km / bunka`
+      : `${Math.round(m.metersPerCell)} m / bunka`;
+    const gMin = Number(m.minGrade ?? 0).toFixed(1);
+    const gMax = Number(m.maxGrade ?? 0).toFixed(1);
+    return `${m.cols} × ${m.rows} = ${m.totalCells} štvorčekov · ${stepStr} · sklon ${gMin}% až +${gMax}%`;
+  };
+
+  const triggerUpdate = () => {
+    compositor.invalidateLayer(layer.id);
+    refreshDisplayPreservingSlits({ refreshLiveSliceIfUncommitted: false }).then(() => {
+      const st = document.getElementById('matrixMetaStatus');
+      const m = compositor.matrixCache.get(layer.id) || compositor.lastMatrixMeta;
+      if (st && m) st.textContent = formatMetaText(m);
+    });
+  };
+  const triggerDebounced = debounce(triggerUpdate, 45);
+
+  const meta = compositor.matrixCache.get(layer.id) || compositor.lastMatrixMeta;
+
+  // Sekcia A: Matica štvorčekov (bez medzier) & Mapovanie sklonu na uhol
+  const secA = document.createElement('div');
+  secA.className = 'section';
+  secA.innerHTML = `
+    <div class="section-head">
+      <span class="section-title">Matica štvorčekov &amp; Sklon → Uhol</span>
+      <button id="btnRefreshMatrix" class="sm">↺ Prepočítať</button>
+    </div>
+    <div class="mono-small" id="matrixMetaStatus" style="margin-bottom:8px; line-height:1.38;">${escapeHtml(formatMetaText(meta))}</div>
+    <div class="control-group">
+      <label class="control-label" style="display:block; margin-bottom:4px;">GPX trasa (rešpektuje orez z karty 01)</label>
+      <select id="matTrackSel">${buildTrackSelectorHtml(p.trackId)}</select>
+    </div>
+    <div class="control-group">
+      <div class="control-row"><label class="control-label">Počet štvorčekov v riadku (stĺpce)</label><span class="control-val" id="matColsVal">${p.cols}</span></div>
+      <input type="range" id="matCols" min="3" max="40" step="1" value="${p.cols}" />
+    </div>
+    <div class="control-group">
+      <div class="control-row"><label class="control-label">Vonkajšia pasparta (okraj formátu)</label><span class="control-val" id="matMarginVal">${p.marginPct}%</span></div>
+      <input type="range" id="matMargin" min="0" max="18" step="0.5" value="${p.marginPct}" />
+    </div>
+    <div class="control-group">
+      <label class="control-label" style="display:block; margin-bottom:4px;">Poradie čítania trasy v matici</label>
+      <select id="matReadOrder">
+        <option value="ltr-rows" ${p.readOrder === 'ltr-rows' ? 'selected' : ''}>Po riadkoch zľava doprava (klasické čítanie)</option>
+        <option value="snake" ${p.readOrder === 'snake' ? 'selected' : ''}>Hadík (striedavé riadky bez skoku)</option>
+        <option value="ttb-cols" ${p.readOrder === 'ttb-cols' ? 'selected' : ''}>Po stĺpcoch zhora nadol</option>
+      </select>
+    </div>
+    <div class="control-group control-divider">
+      <label class="control-label" style="display:block; margin-bottom:4px;">Prepočet sklonu GPX na uhol šípky</label>
+      <select id="matAngleMode">
+        <option value="zero-horizontal" ${(p.angleMode || 'zero-horizontal') === 'zero-horizontal' ? 'selected' : ''}>0 % = vodorovne · max stúpanie ↑ · max zjazd ↓</option>
+        <option value="relative-full" ${p.angleMode === 'relative-full' ? 'selected' : ''}>Roztiahnuť celý výrez (min ↓ až max ↑)</option>
+        <option value="fixed-15" ${p.angleMode === 'fixed-15' ? 'selected' : ''}>Pevná mierka (±15 % = kolmo ↑ / ↓)</option>
+      </select>
+    </div>
+    <div class="control-group">
+      <div class="control-row"><label class="control-label">Vyhladenie sklonu medzi bunkami</label><span class="control-val" id="matSmoothVal">${p.gradeSmoothing}</span></div>
+      <input type="range" id="matSmooth" min="0" max="4" step="1" value="${p.gradeSmoothing}" />
+    </div>
+  `;
+  el.layerInspector.appendChild(secA);
+
+  secA.querySelector('#btnRefreshMatrix').addEventListener('click', triggerUpdate);
+  secA.querySelector('#matTrackSel').addEventListener('change', (e) => { p.trackId = e.target.value || null; triggerUpdate(); });
+  secA.querySelector('#matCols').addEventListener('input', (e) => { p.cols = +e.target.value; secA.querySelector('#matColsVal').textContent = `${p.cols}`; triggerDebounced(); });
+  secA.querySelector('#matMargin').addEventListener('input', (e) => { p.marginPct = +e.target.value; secA.querySelector('#matMarginVal').textContent = `${p.marginPct}%`; triggerDebounced(); });
+  secA.querySelector('#matReadOrder').addEventListener('change', (e) => { p.readOrder = e.target.value; triggerUpdate(); });
+  secA.querySelector('#matAngleMode').addEventListener('change', (e) => { p.angleMode = e.target.value; triggerUpdate(); });
+  secA.querySelector('#matSmooth').addEventListener('input', (e) => { p.gradeSmoothing = +e.target.value; secA.querySelector('#matSmoothVal').textContent = `${p.gradeSmoothing}`; triggerDebounced(); });
+
+  // Sekcia B: Tvar šípky (Rýchlosť -> Dĺžka trojuholníka) & Proporcie
+  const secB = document.createElement('div');
+  secB.className = 'section';
+  secB.innerHTML = `
+    <div class="section-head"><span class="section-title">Tvar šípky (Rýchlosť → Dĺžka hrotu)</span></div>
+    <div class="control-group">
+      <div class="control-row"><label class="control-label">Krátky hrot (najnižšia rýchlosť)</label><span class="control-val" id="matHMinVal">${p.headMinPct}%</span></div>
+      <input type="range" id="matHMin" min="8" max="40" step="1" value="${p.headMinPct}" />
+    </div>
+    <div class="control-group">
+      <div class="control-row"><label class="control-label">Dlhý hrot (najvyššia rýchlosť)</label><span class="control-val" id="matHMaxVal">${p.headMaxPct}%</span></div>
+      <input type="range" id="matHMax" min="40" max="92" step="1" value="${p.headMaxPct}" />
+    </div>
+    <div class="control-group">
+      <div class="control-row"><label class="control-label">Citlivosť rýchlosti (krivka)</label><span class="control-val" id="matSpdCurveVal">${Number(p.speedCurve).toFixed(2)}×</span></div>
+      <input type="range" id="matSpdCurve" min="0.4" max="2.5" step="0.05" value="${p.speedCurve}" />
+    </div>
+    <div class="control-group control-divider">
+      <div class="control-row"><label class="control-label">Hrúbka drieku (% štvorčeka)</label><span class="control-val" id="matShaftVal">${Number(p.shaftPct).toFixed(1)}%</span></div>
+      <input type="range" id="matShaft" min="1.5" max="14" step="0.5" value="${p.shaftPct}" />
+    </div>
+    <div class="control-group">
+      <div class="control-row"><label class="control-label">Šírka základne trojuholníka</label><span class="control-val" id="matHeadWVal">${p.headWidthPct}%</span></div>
+      <input type="range" id="matHeadW" min="16" max="68" step="1" value="${p.headWidthPct}" />
+    </div>
+    <div class="control-group control-divider">
+      <div class="control-row">
+        <label class="control-label">Farba šípky</label>
+        <select id="matArrowColMode" style="width:155px;">
+          <option value="white" ${(p.arrowColorMode || 'white') === 'white' ? 'selected' : ''}>Čistá biela</option>
+          <option value="auto-contrast" ${p.arrowColorMode === 'auto-contrast' ? 'selected' : ''}>Auto kontrast (čierna/biela)</option>
+          <option value="custom" ${p.arrowColorMode === 'custom' ? 'selected' : ''}>Vlastná farba</option>
+        </select>
+      </div>
+      <div class="control-row ${p.arrowColorMode === 'custom' ? '' : 'hidden'}" id="matArrowColRow" style="margin-top:6px;">
+        <label class="control-label">Odtieň šípky</label>
+        <input type="color" id="matArrowColInp" value="${p.arrowColor || '#ffffff'}" style="width:48px;height:24px;" />
+      </div>
+    </div>
+  `;
+  el.layerInspector.appendChild(secB);
+
+  secB.querySelector('#matHMin').addEventListener('input', (e) => {
+    p.headMinPct = +e.target.value;
+    if (p.headMaxPct < p.headMinPct + 8) { p.headMaxPct = p.headMinPct + 8; secB.querySelector('#matHMax').value = p.headMaxPct; secB.querySelector('#matHMaxVal').textContent = `${p.headMaxPct}%`; }
+    secB.querySelector('#matHMinVal').textContent = `${p.headMinPct}%`; triggerDebounced();
+  });
+  secB.querySelector('#matHMax').addEventListener('input', (e) => {
+    p.headMaxPct = +e.target.value;
+    if (p.headMinPct > p.headMaxPct - 8) { p.headMinPct = p.headMaxPct - 8; secB.querySelector('#matHMin').value = p.headMinPct; secB.querySelector('#matHMinVal').textContent = `${p.headMinPct}%`; }
+    secB.querySelector('#matHMaxVal').textContent = `${p.headMaxPct}%`; triggerDebounced();
+  });
+  secB.querySelector('#matSpdCurve').addEventListener('input', (e) => { p.speedCurve = +e.target.value; secB.querySelector('#matSpdCurveVal').textContent = `${p.speedCurve.toFixed(2)}×`; triggerDebounced(); });
+  secB.querySelector('#matShaft').addEventListener('input', (e) => { p.shaftPct = +e.target.value; secB.querySelector('#matShaftVal').textContent = `${p.shaftPct.toFixed(1)}%`; triggerDebounced(); });
+  secB.querySelector('#matHeadW').addEventListener('input', (e) => { p.headWidthPct = +e.target.value; secB.querySelector('#matHeadWVal').textContent = `${p.headWidthPct}%`; triggerDebounced(); });
+  secB.querySelector('#matArrowColMode').addEventListener('change', (e) => {
+    p.arrowColorMode = e.target.value;
+    secB.querySelector('#matArrowColRow').classList.toggle('hidden', p.arrowColorMode !== 'custom');
+    triggerUpdate();
+  });
+  secB.querySelector('#matArrowColInp').addEventListener('input', (e) => { p.arrowColor = e.target.value; triggerDebounced(); });
+
+  // Sekcia C: Farba pozadia štvorčekov riadená GPX metrikou + 5-farebná paleta
+  const secC = document.createElement('div');
+  secC.className = 'section';
+  const cc = p.customColors;
+  const en = p.enabledStops;
+  secC.innerHTML = `
+    <div class="section-head"><span class="section-title">Farba štvorčekov (GPX Metrika)</span></div>
+    <div class="control-group">
+      <label class="control-label" style="display:block; margin-bottom:4px;">Farbu pozadia štvorčeka riadi</label>
+      <select id="matColorMetric">
+        <option value="grade" ${(p.colorMetric || 'grade') === 'grade' ? 'selected' : ''}>Sklon terénu (%)</option>
+        <option value="ele" ${p.colorMetric === 'ele' ? 'selected' : ''}>Nadmorská výška (m)</option>
+        <option value="speed" ${p.colorMetric === 'speed' ? 'selected' : ''}>Rýchlosť (GPX km/h)</option>
+        <option value="hr" ${p.colorMetric === 'hr' ? 'selected' : ''}>Srdcový tep (HR bpm)</option>
+        <option value="curvature" ${p.colorMetric === 'curvature' ? 'selected' : ''}>Krivosť zákrut</option>
+        <option value="decel" ${p.colorMetric === 'decel' ? 'selected' : ''}>Brzdné zóny (Δv)</option>
+        <option value="progress" ${p.colorMetric === 'progress' ? 'selected' : ''}>Priebeh trasy (štart → cieľ)</option>
+      </select>
+    </div>
+    <label class="check-row" style="margin-bottom:8px;"><input type="checkbox" id="matInvertCol" ${p.invertColor ? 'checked' : ''} />Obrátiť poradie farieb palety</label>
+    <div class="control-divider">
+      <div class="palette-grid" id="matPaletteGrid">
+        ${Object.keys(DEFAULT_PALETTES).map(k => {
+          const pal = DEFAULT_PALETTES[k];
+          return `<button class="palette-btn ${p.palette === k ? 'active' : ''}" data-pal="${k}"><div class="palette-swatches"><span style="background:${rgbToHex(pal.bg)}"></span><span style="background:${rgbToHex(pal.stops[0])}"></span><span style="background:${rgbToHex(pal.stops[1])}"></span><span style="background:${rgbToHex(pal.stops[2])}"></span></div><span class="palette-name">${pal.name}</span></button>`;
+        }).join('')}
+        <button class="palette-btn ${p.palette === 'custom' ? 'active' : ''}" data-pal="custom"><div class="palette-swatches" id="matCustomSwatch"><span style="background:${cc.bg}"></span><span style="background:${cc.c0}"></span><span style="background:${cc.c1}"></span><span style="background:${cc.c2}"></span></div><span class="palette-name">Vlastná</span></button>
+      </div>
+      <div class="control-row" style="margin-top:6px; margin-bottom:2px;"><span class="control-label">Uzly palety štvorčekov</span><span class="mono-small">klik na názov = zap/vyp</span></div>
+      <div class="custom-colors-grid" id="matColorsGrid">
+        <div class="color-slot"><input type="color" id="matBg" value="${cc.bg}" /><span>Papier</span></div>
+        ${['Min', 'Str 1', 'Str 2', 'Max'].map((lbl, idx) => `<div class="color-slot ${en[idx] ? '' : 'off'}" data-stop-slot="${idx}"><input type="color" id="matC${idx}" value="${cc['c' + idx]}" /><button type="button" class="color-toggle ${en[idx] ? 'active' : ''}" data-stop="${idx}"><span class="stop-dot"></span>${lbl}</button></div>`).join('')}
+      </div>
+    </div>
+  `;
+  el.layerInspector.appendChild(secC);
+
+  secC.querySelector('#matColorMetric').addEventListener('change', (e) => { p.colorMetric = e.target.value; triggerUpdate(); });
+  secC.querySelector('#matInvertCol').addEventListener('change', (e) => { p.invertColor = e.target.checked; triggerUpdate(); });
+
+  secC.querySelector('#matPaletteGrid').addEventListener('click', (e) => {
+    const btn = e.target.closest('.palette-btn'); if (!btn) return;
+    p.palette = btn.dataset.pal;
+    if (p.palette !== 'custom') {
+      const pal = DEFAULT_PALETTES[p.palette];
+      p.customColors = { bg: rgbToHex(pal.bg), c0: rgbToHex(pal.stops[0]), c1: rgbToHex(pal.stops[1]), c2: rgbToHex(pal.stops[2]), c3: rgbToHex(pal.stops[3]) };
+    }
+    renderLayerInspector(); triggerUpdate();
+  });
+
+  ['matBg', 'matC0', 'matC1', 'matC2', 'matC3'].forEach(cid => {
+    secC.querySelector(`#${cid}`).addEventListener('input', () => {
+      p.customColors = {
+        bg: secC.querySelector('#matBg').value, c0: secC.querySelector('#matC0').value,
+        c1: secC.querySelector('#matC1').value, c2: secC.querySelector('#matC2').value, c3: secC.querySelector('#matC3').value
+      };
+      p.palette = 'custom';
+      const paper = layerStack.getPaperLayer();
+      if (paper && cid === 'matBg') {
+        paper.params.color = p.customColors.bg;
+        compositor.invalidateLayer(paper.id);
+        refreshDisplayPreservingSlits({ refreshLiveSliceIfUncommitted: false });
+        return;
+      }
+      secC.querySelectorAll('.palette-btn').forEach(b => b.classList.toggle('active', b.dataset.pal === 'custom'));
+      const spans = secC.querySelectorAll('#matCustomSwatch span');
+      [p.customColors.bg, p.customColors.c0, p.customColors.c1, p.customColors.c2].forEach((col, i) => { if (spans[i]) spans[i].style.background = col; });
+      triggerDebounced();
+    });
+  });
+
+  secC.querySelector('#matColorsGrid').addEventListener('click', (e) => {
+    const btn = e.target.closest('.color-toggle'); if (!btn) return;
+    const idx = Number(btn.dataset.stop);
+    if (p.enabledStops[idx] && p.enabledStops.filter(Boolean).length <= 1) { showToast('Aspoň jedna farba musí zostať zapnutá.'); return; }
+    p.enabledStops[idx] = !p.enabledStops[idx];
+    renderLayerInspector(); triggerUpdate();
+  });
+}
 
 function renderOpticInspector(layer) {
   if (!layer.params) layer.params = {};
