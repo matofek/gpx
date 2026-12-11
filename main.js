@@ -7,10 +7,10 @@ import { bus, EVENTS } from './core/events.js';
 import { registry } from './core/registry.js';
 import { saveStoredTracks, loadStoredTracks, clearStoredTracks, savePrefs, loadPrefs } from './core/persistence.js';
 import { gpxStore, parseGpxXml, buildFullTrack } from './core/gpx-store.js?v=2.13';
-import { layerStack, BLEND_MODES, LAYER_TYPE_META } from './core/layer-stack.js?v=2.16';
+import { layerStack, BLEND_MODES, LAYER_TYPE_META } from './core/layer-stack.js?v=2.16.1';
 import { stepSlitSimulation, updateBladeEdgeMask } from './core/slit-engine.js?v=2.13';
 import { getScannerMaxCursor } from './core/slit-geometry.js';
-import { Compositor, getExportDimensions } from './core/compositor.js?v=2.16';
+import { Compositor, getExportDimensions } from './core/compositor.js?v=2.16.1';
 import { buildSchemaControls } from './core/ui-builder.js';
 
 import { register as regImpasto } from './modules/brushes/impasto.js';
@@ -27,7 +27,7 @@ import { register as regBleed, bleedLayerPlugin } from './modules/layers/bleed-l
 import { register as regPowder, powderLayerPlugin } from './modules/layers/powder-layer.js?v=2.13';
 import { register as regShapes, getDefaultShapesParams } from './modules/layers/shapes-layer.js?v=2.13';
 import { register as regOptic, getDefaultOpticParams, resolveOpticGeometry } from './modules/layers/optic-layer.js?v=2.14.2';
-import { register as regMatrix, getDefaultMatrixParams } from './modules/layers/matrix-layer.js?v=2.16';
+import { register as regMatrix, getDefaultMatrixParams } from './modules/layers/matrix-layer.js?v=2.16.1';
 import { getDefaultVectorParams } from './modules/layers/vector-renderer.js?v=2.13';
 import { HistoryManager } from './core/history.js?v=2.13';
 import { loadCustomFontFile, ensureLayerFontsLoaded } from './core/font-manager.js?v=2.13';
@@ -1494,6 +1494,8 @@ function renderMatrixInspector(layer) {
   const meta = compositor.matrixCache.get(layer.id) || compositor.lastMatrixMeta;
   const style = p.cellStyle || 'arrow';
   const isArrow = style === 'arrow';
+  const isDart = style === 'dart';
+  const isDots = style === 'dots';
   const isHorizon = style === 'horizon';
   const isWedge = style === 'corner-wedge';
   const isCustomFg = (p.arrowColorMode === 'custom' || p.arrowColorMode === 'custom-invert');
@@ -1511,9 +1513,11 @@ function renderMatrixInspector(layer) {
     <div class="control-group">
       <label class="control-label" style="display:block; margin-bottom:4px;">Grafický štýl štvorčeka</label>
       <select id="matCellStyle">
-        <option value="arrow" ${isArrow ? 'selected' : ''}>1. Šípka (variabilná alebo pevný tvar)</option>
-        <option value="horizon" ${isHorizon ? 'selected' : ''}>2. Stredový horizont (50:50 / posun plochy)</option>
-        <option value="corner-wedge" ${isWedge ? 'selected' : ''}>3. Klin z rohu (rastúca hmota kopca)</option>
+        <option value="arrow" ${isArrow ? 'selected' : ''}>1. Šípka s driekom (od okraja po okraj)</option>
+        <option value="dart" ${isDart ? 'selected' : ''}>2. Plávajúci trojuholník (špic bez drieku)</option>
+        <option value="dots" ${isDots ? 'selected' : ''}>3. Dvojbodka (dva kruhy v osi sklonu)</option>
+        <option value="horizon" ${isHorizon ? 'selected' : ''}>4. Stredový horizont (50:50 / posun plochy)</option>
+        <option value="corner-wedge" ${isWedge ? 'selected' : ''}>5. Klin z rohu (rastúca hmota kopca)</option>
       </select>
     </div>
     <div class="control-group">
@@ -1566,15 +1570,26 @@ function renderMatrixInspector(layer) {
   secA.querySelector('#matAngleMode').addEventListener('change', (e) => { p.angleMode = e.target.value; triggerUpdate(); });
   secA.querySelector('#matSmooth').addEventListener('input', (e) => { p.gradeSmoothing = +e.target.value; secA.querySelector('#matSmoothVal').textContent = `${p.gradeSmoothing}`; triggerDebounced(); });
 
-  // Sekcia B: Tvar prvku (Šípka / Horizont / Klin) & WCAG Auto-kontrast farby
+  // Sekcia B: Tvar prvku (Šípka / Špic / Dvojbodka / Horizont / Klin) & WCAG Auto-kontrast farby
   const secB = document.createElement('div');
   secB.className = 'section';
-  secB.innerHTML = `
-    <div class="section-head"><span class="section-title">${isArrow ? 'Tvar šípky &amp; WCAG Kontrast' : (isHorizon ? 'Horizont &amp; Geometria rýchlosti' : 'Klin z rohu &amp; WCAG Kontrast')}</span></div>
+  const secBTitle = isArrow ? 'Tvar šípky &amp; WCAG Kontrast'
+    : isDart ? 'Plávajúci trojuholník &amp; WCAG Kontrast'
+    : isDots ? 'Dvojbodka &amp; WCAG Kontrast'
+    : isHorizon ? 'Horizont &amp; Geometria rýchlosti'
+    : 'Klin z rohu &amp; WCAG Kontrast';
 
-    <div id="matArrowOpts" class="${isArrow ? '' : 'hidden'}">
+  const hideSpeedCurve = ((isArrow || isDart) && p.arrowShapeMode === 'fixed')
+    || (isDots && (p.dotsSpeedMode || 'spacing') === 'none')
+    || (isHorizon && p.horizonSpeedMode === 'none')
+    || (isWedge && (p.wedgeSpeedMode || 'none') === 'none');
+
+  secB.innerHTML = `
+    <div class="section-head"><span class="section-title">${secBTitle}</span></div>
+
+    <div id="matArrowDartOpts" class="${(isArrow || isDart) ? '' : 'hidden'}">
       <div class="control-group">
-        <label class="control-label" style="display:block; margin-bottom:4px;">Tvar šípky riadi</label>
+        <label class="control-label" style="display:block; margin-bottom:4px;">${isDart ? 'Dĺžku trojuholníka riadi' : 'Tvar šípky riadi'}</label>
         <select id="matArrowShapeMode">
           <option value="speed" ${(p.arrowShapeMode || 'speed') === 'speed' ? 'selected' : ''}>Rýchlosť (krátky ↔ dlhý trojuholník)</option>
           <option value="fixed" ${p.arrowShapeMode === 'fixed' ? 'selected' : ''}>Pevný jednotný tvar (rýchlosť nechaj na farbu)</option>
@@ -1582,11 +1597,11 @@ function renderMatrixInspector(layer) {
       </div>
       <div id="matArrowFixedWrap" class="${p.arrowShapeMode === 'fixed' ? '' : 'hidden'}">
         <div class="control-group">
-          <div class="control-row"><label class="control-label">Dĺžka jednotného hrotu</label><span class="control-val" id="matFixHeadVal">${p.fixedHeadPct ?? 34}%</span></div>
-          <input type="range" id="matFixHead" min="12" max="82" step="1" value="${p.fixedHeadPct ?? 34}" />
+          <div class="control-row"><label class="control-label">${isDart ? 'Dĺžka jednotného trojuholníka' : 'Dĺžka jednotného hrotu'}</label><span class="control-val" id="matFixHeadVal">${p.fixedHeadPct ?? 34}%</span></div>
+          <input type="range" id="matFixHead" min="12" max="90" step="1" value="${p.fixedHeadPct ?? 34}" />
         </div>
       </div>
-      <div id="matArrowSpeedWrap" class="${p.arrowShapeMode === 'fixed' ? 'hidden' : ''}">
+      <div id="matArrowSpeedWrap" class="${(isArrow && p.arrowShapeMode !== 'fixed') ? '' : 'hidden'}">
         <div class="control-group">
           <div class="control-row"><label class="control-label">Krátky hrot (najnižšia rýchlosť)</label><span class="control-val" id="matHMinVal">${p.headMinPct}%</span></div>
           <input type="range" id="matHMin" min="8" max="40" step="1" value="${p.headMinPct}" />
@@ -1596,13 +1611,43 @@ function renderMatrixInspector(layer) {
           <input type="range" id="matHMax" min="40" max="92" step="1" value="${p.headMaxPct}" />
         </div>
       </div>
-      <div class="control-group">
+      <div id="matDartSpeedWrap" class="${(isDart && p.arrowShapeMode !== 'fixed') ? '' : 'hidden'}">
+        <div class="control-group">
+          <div class="control-row"><label class="control-label">Krátky špic (najnižšia rýchlosť)</label><span class="control-val" id="matDMinVal">${p.dartMinLenPct ?? 26}%</span></div>
+          <input type="range" id="matDMin" min="12" max="55" step="1" value="${p.dartMinLenPct ?? 26}" />
+        </div>
+        <div class="control-group">
+          <div class="control-row"><label class="control-label">Dlhý špic (najvyššia rýchlosť)</label><span class="control-val" id="matDMaxVal">${p.dartMaxLenPct ?? 84}%</span></div>
+          <input type="range" id="matDMax" min="45" max="112" step="1" value="${p.dartMaxLenPct ?? 84}" />
+        </div>
+      </div>
+      <div class="control-group ${isArrow ? '' : 'hidden'}">
         <div class="control-row"><label class="control-label">Hrúbka drieku (% štvorčeka)</label><span class="control-val" id="matShaftVal">${Number(p.shaftPct).toFixed(1)}%</span></div>
         <input type="range" id="matShaft" min="1.5" max="14" step="0.5" value="${p.shaftPct}" />
       </div>
       <div class="control-group">
         <div class="control-row"><label class="control-label">Šírka základne trojuholníka</label><span class="control-val" id="matHeadWVal">${p.headWidthPct}%</span></div>
-        <input type="range" id="matHeadW" min="16" max="68" step="1" value="${p.headWidthPct}" />
+        <input type="range" id="matHeadW" min="14" max="68" step="1" value="${p.headWidthPct}" />
+      </div>
+    </div>
+
+    <div id="matDotsOpts" class="${isDots ? '' : 'hidden'}">
+      <div class="control-group">
+        <label class="control-label" style="display:block; margin-bottom:4px;">Ako prejaviť rýchlosť v dvojbodke</label>
+        <select id="matDotsSpdMode">
+          <option value="spacing" ${(p.dotsSpeedMode || 'spacing') === 'spacing' ? 'selected' : ''}>Rozstup bodov (pomalé blízko ↔ rýchle ďaleko)</option>
+          <option value="none" ${p.dotsSpeedMode === 'none' ? 'selected' : ''}>Iba farbou (pevná veľkosť aj rozstup)</option>
+          <option value="size" ${p.dotsSpeedMode === 'size' ? 'selected' : ''}>Veľkosť oboch kruhov podľa rýchlosti</option>
+          <option value="asymmetric" ${p.dotsSpeedMode === 'asymmetric' ? 'selected' : ''}>Predný bod rastie s rýchlosťou (ukazuje smer)</option>
+        </select>
+      </div>
+      <div class="control-group">
+        <div class="control-row"><label class="control-label">Priemer kruhov (% štvorčeka)</label><span class="control-val" id="matDotSizeVal">${p.dotSizePct ?? 22}%</span></div>
+        <input type="range" id="matDotSize" min="8" max="38" step="1" value="${p.dotSizePct ?? 22}" />
+      </div>
+      <div class="control-group">
+        <div class="control-row"><label class="control-label">Základný rozstup stredov</label><span class="control-val" id="matDotSpVal">${p.dotSpacingPct ?? 36}%</span></div>
+        <input type="range" id="matDotSp" min="16" max="66" step="1" value="${p.dotSpacingPct ?? 36}" />
       </div>
     </div>
 
@@ -1631,13 +1676,13 @@ function renderMatrixInspector(layer) {
       </div>
     </div>
 
-    <div class="control-group ${(isArrow && p.arrowShapeMode === 'fixed') || (isHorizon && p.horizonSpeedMode === 'none') || (isWedge && (p.wedgeSpeedMode || 'none') === 'none') ? 'hidden' : ''}">
+    <div class="control-group ${hideSpeedCurve ? 'hidden' : ''}">
       <div class="control-row"><label class="control-label">Citlivosť rýchlosti (krivka)</label><span class="control-val" id="matSpdCurveVal">${Number(p.speedCurve).toFixed(2)}×</span></div>
       <input type="range" id="matSpdCurve" min="0.4" max="2.5" step="0.05" value="${p.speedCurve}" />
     </div>
 
     <div class="control-group control-divider">
-      <label class="control-label" style="display:block; margin-bottom:4px;">Farba grafiky (${isArrow ? 'šípka' : 'druhá plocha'})</label>
+      <label class="control-label" style="display:block; margin-bottom:4px;">Farba grafiky (${isArrow ? 'šípka' : (isDart ? 'trojuholník' : (isDots ? 'dvojbodka' : 'druhá plocha'))})</label>
       <select id="matArrowColMode">
         <option value="auto-contrast" ${(p.arrowColorMode || 'auto-contrast') === 'auto-contrast' ? 'selected' : ''}>Auto kontrast (presný WCAG čierna / biela)</option>
         <option value="custom-invert" ${p.arrowColorMode === 'custom-invert' ? 'selected' : ''}>Vlastná farba + auto-inverzia (čierna na čiernej → biela)</option>
@@ -1665,8 +1710,21 @@ function renderMatrixInspector(layer) {
     if (p.headMinPct > p.headMaxPct - 8) { p.headMinPct = p.headMaxPct - 8; secB.querySelector('#matHMin').value = p.headMinPct; secB.querySelector('#matHMinVal').textContent = `${p.headMinPct}%`; }
     secB.querySelector('#matHMaxVal').textContent = `${p.headMaxPct}%`; triggerDebounced();
   });
+  secB.querySelector('#matDMin').addEventListener('input', (e) => {
+    p.dartMinLenPct = +e.target.value;
+    if ((p.dartMaxLenPct ?? 84) < p.dartMinLenPct + 10) { p.dartMaxLenPct = p.dartMinLenPct + 10; secB.querySelector('#matDMax').value = p.dartMaxLenPct; secB.querySelector('#matDMaxVal').textContent = `${p.dartMaxLenPct}%`; }
+    secB.querySelector('#matDMinVal').textContent = `${p.dartMinLenPct}%`; triggerDebounced();
+  });
+  secB.querySelector('#matDMax').addEventListener('input', (e) => {
+    p.dartMaxLenPct = +e.target.value;
+    if ((p.dartMinLenPct ?? 26) > p.dartMaxLenPct - 10) { p.dartMinLenPct = p.dartMaxLenPct - 10; secB.querySelector('#matDMin').value = p.dartMinLenPct; secB.querySelector('#matDMinVal').textContent = `${p.dartMinLenPct}%`; }
+    secB.querySelector('#matDMaxVal').textContent = `${p.dartMaxLenPct}%`; triggerDebounced();
+  });
   secB.querySelector('#matShaft').addEventListener('input', (e) => { p.shaftPct = +e.target.value; secB.querySelector('#matShaftVal').textContent = `${p.shaftPct.toFixed(1)}%`; triggerDebounced(); });
   secB.querySelector('#matHeadW').addEventListener('input', (e) => { p.headWidthPct = +e.target.value; secB.querySelector('#matHeadWVal').textContent = `${p.headWidthPct}%`; triggerDebounced(); });
+  secB.querySelector('#matDotsSpdMode').addEventListener('change', (e) => { p.dotsSpeedMode = e.target.value; renderLayerInspector(); triggerUpdate(); });
+  secB.querySelector('#matDotSize').addEventListener('input', (e) => { p.dotSizePct = +e.target.value; secB.querySelector('#matDotSizeVal').textContent = `${p.dotSizePct}%`; triggerDebounced(); });
+  secB.querySelector('#matDotSp').addEventListener('input', (e) => { p.dotSpacingPct = +e.target.value; secB.querySelector('#matDotSpVal').textContent = `${p.dotSpacingPct}%`; triggerDebounced(); });
   secB.querySelector('#matHorizonSpdMode').addEventListener('change', (e) => { p.horizonSpeedMode = e.target.value; renderLayerInspector(); triggerUpdate(); });
   secB.querySelector('#matHorShift').addEventListener('input', (e) => { p.horizonShiftPct = +e.target.value; secB.querySelector('#matHorShiftVal').textContent = `${p.horizonShiftPct}%`; triggerDebounced(); });
   secB.querySelector('#matWedgeSpdMode').addEventListener('change', (e) => { p.wedgeSpeedMode = e.target.value; renderLayerInspector(); triggerUpdate(); });
@@ -1710,8 +1768,8 @@ function renderMatrixInspector(layer) {
         </select>
       </div>
       <div class="control-group">
-        <div class="control-row"><label class="control-label">Rýchlosť</label><span class="control-val" id="matAnimSpdVal">${p.animSpeed ?? 28}%</span></div>
-        <input type="range" id="matAnimSpd" min="4" max="100" step="2" value="${p.animSpeed ?? 28}" />
+        <div class="control-row"><label class="control-label">Rýchlosť</label><span class="control-val" id="matAnimSpdVal">${p.animSpeed ?? 18}%</span></div>
+        <input type="range" id="matAnimSpd" min="1" max="100" step="1" value="${p.animSpeed ?? 18}" />
       </div>
     </div>
     <label class="check-row" style="margin-bottom:8px;"><input type="checkbox" id="matAnimLoop" ${p.animLoop !== false ? 'checked' : ''} />Opakovať v nekonečnej slučke</label>
@@ -3150,7 +3208,8 @@ function animate(now) {
       stopMatrixAnimation();
     } else {
       const p = mLayer.params;
-      const pctPerSec = lerp(1.6, 26.0, clamp((p.animSpeed ?? 28) / 100, 0, 1));
+      const normAnimSpd = clamp((p.animSpeed ?? 18) / 100, 0, 1);
+      const pctPerSec = lerp(0.12, 10.5, Math.pow(normAnimSpd, 2.2));
       let nextOff = (p.windowOffset ?? 0) + pctPerSec * dt;
       if (nextOff >= 100) {
         if (p.animLoop !== false && !app.matrixRecording) {

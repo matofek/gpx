@@ -1,5 +1,5 @@
 /* ==========================================================================
- * ŠTRBINA // GPX v2.16 — Vrstva: Štvorčeková matica (Šípky, Horizont, Klin & Animácia)
+ * ŠTRBINA // GPX v2.16.1 — Vrstva: Štvorčeková matica (Šípky, Horizont, Klin & Animácia)
  *
  * Bezškárová mriežka presných štvorčekov (0 px medzery) s 3 geometrickými štýlmi:
  *  1. Šípka (`arrow`): dĺžka trojuholníka podľa rýchlosti ALEBO pevný jednotný tvar
@@ -27,7 +27,7 @@ export function getDefaultMatrixParams() {
     readOrder: 'ltr-rows',           // 'ltr-rows' | 'snake' | 'ttb-cols'
 
     // Štýl grafiky v štvorčeku
-    cellStyle: 'arrow',              // 'arrow' | 'horizon' | 'corner-wedge'
+    cellStyle: 'arrow',              // 'arrow' | 'dart' | 'dots' | 'horizon' | 'corner-wedge'
 
     // Telemetria -> Uhol (sklon)
     angleMode: 'zero-horizontal',    // 'zero-horizontal' | 'relative-full' | 'fixed-15'
@@ -47,6 +47,13 @@ export function getDefaultMatrixParams() {
     horizonShiftPct: 42,             // 0..72 (% posunu deliacej priamky od stredu podľa rýchlosti)
     wedgeSpeedMode: 'none',          // 'none' | 'stripes'
 
+    // 4. Plávajúci trojuholník (špic bez drieku) & 5. Dvojbodka (dva kruhy)
+    dartMinLenPct: 26,               // 12..50 (% strany štvorca pri najnižšej rýchlosti)
+    dartMaxLenPct: 84,               // 45..112 (% strany štvorca pri najvyššej rýchlosti)
+    dotSizePct: 22,                  // 8..38 (% priemeru kruhu vzhľadom na stranu štvorca)
+    dotSpacingPct: 36,               // 16..66 (% rozstupu stredov oboch kruhov)
+    dotsSpeedMode: 'spacing',        // 'none' | 'spacing' | 'size' | 'asymmetric'
+
     // Farba grafiky (šípka / druhá plocha) + presný WCAG auto-kontrast
     arrowColorMode: 'auto-contrast', // 'auto-contrast' | 'custom-invert' | 'palette-pair' | 'white' | 'custom'
     arrowColor: '#16171a',
@@ -64,7 +71,7 @@ export function getDefaultMatrixParams() {
     windowPct: 100,                  // 5..100 (% dĺžky trasy viditeľnej naraz na formáte)
     windowOffset: 0,                 // 0..100 (% posunu okna od štartu po cieľ)
     animStepMode: 'smooth',          // 'smooth' (plynulá vlna po metroch) | 'cell-step' (skok po bunke)
-    animSpeed: 28,                   // 4..100 (% rýchlosti animácie)
+    animSpeed: 18,                   // 1..100 (% rýchlosti animácie, exponenciálna krivka)
     animLoop: true,
 
     // Paleta pozadia (predvolená: tmavohnedá -> terakota -> okrová -> olivovo-béžová)
@@ -255,16 +262,25 @@ function samplePointAtDistance(points, targetM) {
   };
 }
 
-/** Globálne extrémy naprieč celým zdrojovým rozsahom (stabilné farby a uhly pri animácii bez preblikávania!) */
+const rangeExtremaCache = new WeakMap();
+
+/** Globálne extrémy + percentilové CDF naprieč celým zdrojovým rozsahom (stabilná nadmorská výška aj kvantily pri animácii!) */
 function computeRangeExtrema(points, rangeStartM, rangeEndM) {
+  let byRange = rangeExtremaCache.get(points);
+  const rKey = `${Math.round(rangeStartM)}_${Math.round(rangeEndM)}`;
+  if (byRange && byRange.has(rKey)) return byRange.get(rKey);
+
   let minSpeed = Infinity, maxSpeed = -Infinity;
   let minGrade = Infinity, maxGrade = -Infinity;
   let maxPosGrade = 0, maxNegGrade = 0;
   let minEle = Infinity, maxEle = -Infinity;
-  const samples = 240;
+
+  const samples = 280;
+  const rawSamples = new Array(samples + 1);
   for (let i = 0; i <= samples; i++) {
     const dm = lerp(rangeStartM, rangeEndM, i / samples);
     const p = samplePointAtDistance(points, dm);
+    rawSamples[i] = p;
     if (!p) continue;
     const spd = p.speed ?? 0;
     const grd = p.grade ?? 0;
@@ -278,16 +294,59 @@ function computeRangeExtrema(points, rangeStartM, rangeEndM) {
     if (ele < minEle) minEle = ele;
     if (ele > maxEle) maxEle = ele;
   }
-  return {
-    minSpeed: isFinite(minSpeed) ? minSpeed : 0,
-    maxSpeed: isFinite(maxSpeed) ? maxSpeed : 30,
-    minGrade: isFinite(minGrade) ? minGrade : -5,
-    maxGrade: isFinite(maxGrade) ? maxGrade : 5,
-    maxPosGrade,
-    maxNegGrade,
-    minEle: isFinite(minEle) ? minEle : 0,
-    maxEle: isFinite(maxEle) ? maxEle : 100
+
+  minSpeed = isFinite(minSpeed) ? minSpeed : 0;
+  maxSpeed = isFinite(maxSpeed) ? maxSpeed : 30;
+  minGrade = isFinite(minGrade) ? minGrade : -5;
+  maxGrade = isFinite(maxGrade) ? maxGrade : 5;
+  minEle = isFinite(minEle) ? minEle : 0;
+  maxEle = isFinite(maxEle) ? maxEle : 100;
+
+  const spSpan = Math.max(0.5, maxSpeed - minSpeed);
+  const grSpan = Math.max(0.5, maxGrade - minGrade);
+  const elSpan = Math.max(1.0, maxEle - minEle);
+
+  // Globálne zoradené CDF polia pre každú metriku (aby kvantilové delenie cestovalo s celou trasou!)
+  const cdf = {
+    grade: [], speed: [], ele: [], hr: [], curvature: [], decel: [], progress: []
   };
+  for (let i = 0; i <= samples; i++) {
+    const p = rawSamples[i];
+    if (!p) continue;
+    cdf.grade.push(clamp(((p.grade ?? 0) - minGrade) / grSpan, 0, 1));
+    cdf.speed.push(clamp(((p.speed ?? 0) - minSpeed) / spSpan, 0, 1));
+    cdf.ele.push(clamp(((p.eleSmooth ?? 0) - minEle) / elSpan, 0, 1));
+    cdf.hr.push(clamp(p.nHr ?? 0.5, 0, 1));
+    cdf.curvature.push(clamp(p.nCurv ?? 0, 0, 1));
+    cdf.decel.push(clamp(p.nDecel ?? 0, 0, 1));
+    cdf.progress.push(i / samples);
+  }
+  for (const k of Object.keys(cdf)) cdf[k].sort((a, b) => a - b);
+
+  const res = {
+    minSpeed, maxSpeed, minGrade, maxGrade, maxPosGrade, maxNegGrade, minEle, maxEle, cdf
+  };
+  if (!byRange) { byRange = new Map(); rangeExtremaCache.set(points, byRange); }
+  if (byRange.size > 6) byRange.clear();
+  byRange.set(rKey, res);
+  return res;
+}
+
+/** Globálne percentilové poradie hodnoty `val` voči zoradenému poľu `sortedCdf` (binárne vyhľadávanie O(log N)) */
+function lookupGlobalQuantile(sortedCdf, val, invert) {
+  const n = sortedCdf ? sortedCdf.length : 0;
+  if (n < 2) return val;
+  const vOrig = invert ? (1 - val) : val;
+  let lo = 0, hi = n - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (sortedCdf[mid] < vOrig) lo = mid + 1;
+    else hi = mid;
+  }
+  let hiEq = lo;
+  while (hiEq + 1 < n && Math.abs(sortedCdf[hiEq + 1] - sortedCdf[lo]) < 1e-6) hiEq++;
+  const rank = (0.5 * (lo + hiEq)) / (n - 1);
+  return invert ? (1 - rank) : rank;
 }
 
 /** Rozdelí aktívne posuvné okno GPX trasy na `cellCount` rovnakých vzdialenostných segmentov */
@@ -409,12 +468,14 @@ function buildMatrixTelemetryCells(trackOrPoints, cellCount, params) {
 
   // Ak je aktívne posuvné okno (< 100 %), normalizujeme voči CELÉMU rozsahu trasy (nulové preblikávanie pri animácii!)
   let minSpeed, maxSpeed, minGrade, maxGrade, maxPosGrade, maxNegGrade, minEle, maxEle;
+  let globalCdf = null;
   if (windowFrac < 0.995) {
     const ext = computeRangeExtrema(srcPoints, rangeStartM, rangeEndM);
     minSpeed = ext.minSpeed; maxSpeed = ext.maxSpeed;
     minGrade = ext.minGrade; maxGrade = ext.maxGrade;
     maxPosGrade = ext.maxPosGrade; maxNegGrade = ext.maxNegGrade;
     minEle = ext.minEle; maxEle = ext.maxEle;
+    globalCdf = ext.cdf;
   } else {
     minSpeed = Infinity; maxSpeed = -Infinity;
     minGrade = Infinity; maxGrade = -Infinity;
@@ -472,7 +533,8 @@ function buildMatrixTelemetryCells(trackOrPoints, cellCount, params) {
     winStartM,
     winEndM,
     rangeStartM,
-    rangeEndM
+    rangeEndM,
+    globalCdf
   };
 }
 
@@ -548,7 +610,7 @@ function computeQuantileRanks(vals) {
   return ranks;
 }
 
-function buildCellColorValues(cells, params, activeStopCount) {
+function buildCellColorValues(cells, params, activeStopCount, globalCdf = null) {
   const n = cells.length;
   const metric = params.colorMetric || 'grade';
   const invert = !!params.invertColor;
@@ -586,7 +648,18 @@ function buildCellColorValues(cells, params, activeStopCount) {
     }
   }
 
-  const mapped = (params.colorBinMode === 'quantile') ? computeQuantileRanks(grouped) : grouped;
+  let mapped = grouped;
+  if (params.colorBinMode === 'quantile') {
+    const cdfArr = globalCdf ? globalCdf[metric] : null;
+    if (cdfArr && cdfArr.length >= 2) {
+      mapped = new Float64Array(n);
+      for (let i = 0; i < n; i++) {
+        mapped[i] = lookupGlobalQuantile(cdfArr, grouped[i], invert);
+      }
+    } else {
+      mapped = computeQuantileRanks(grouped);
+    }
+  }
   const requestedGroups = Math.round(Number(params.colorGroups ?? 0));
   const groups = requestedGroups >= 2 ? clamp(requestedGroups, 2, 12) : Math.max(1, activeStopCount);
   const smoothness = clamp(Number(params.colorSmoothness ?? 100) / 100, 0, 1);
@@ -766,6 +839,85 @@ function drawCornerWedgeGlyph(ctx, x0, y0, cw, ch, cell, params, fgFill) {
   }
 }
 
+
+/** Štýl 4: Plávajúci trojuholník / Špic bez drieku (s čistým okrajom vnútri štvorčeka, podľa spodného radu prílohy) */
+function drawDartGlyph(ctx, cx, cy, S, cell, params, fgFill) {
+  const canvasRad = (-cell.angleDeg * Math.PI) / 180;
+  const shapeMode = params.arrowShapeMode || 'speed';
+  const headWidthFrac = clamp(Number(params.headWidthPct ?? 34), 12, 68) / 100;
+
+  let lenFrac;
+  if (shapeMode === 'fixed') {
+    lenFrac = clamp(Number(params.fixedHeadPct ?? 46), 14, 96) / 100;
+  } else {
+    const minL = clamp(Number(params.dartMinLenPct ?? 26), 10, 60) / 100;
+    const maxL = Math.max(minL + 0.05, clamp(Number(params.dartMaxLenPct ?? 84), 35, 114) / 100);
+    const speedCurve = clamp(Number(params.speedCurve ?? 1.0), 0.35, 3.0);
+    const vFactor = Math.pow(cell.speedNorm, speedCurve);
+    lenFrac = lerp(minL, maxL, vFactor);
+  }
+
+  // Pri 45° má štvorec diagonálu √2·S; udržujeme bezpečný dýchajúci okraj 8 % od stien bunky
+  const maxAxis = Math.max(Math.abs(Math.cos(canvasRad)), Math.abs(Math.sin(canvasRad)), 1e-6);
+  const maxFitLen = (S * 0.86) / maxAxis;
+  const triLen = Math.min(S * lenFrac, maxFitLen);
+  const halfW = Math.min(S * 0.42, (S * headWidthFrac) * 0.5);
+
+  ctx.translate(cx, cy);
+  ctx.rotate(canvasRad);
+  ctx.fillStyle = fgFill;
+
+  ctx.beginPath();
+  ctx.moveTo(triLen * 0.52, 0);
+  ctx.lineTo(-triLen * 0.48, -halfW);
+  ctx.lineTo(-triLen * 0.48, halfW);
+  ctx.closePath();
+  ctx.fill();
+}
+
+/** Štýl 5: Dvojbodka (dva plné kruhy naklonené v osi sklonu, podľa horného radu prílohy) */
+function drawDotsGlyph(ctx, cx, cy, S, cell, params, fgFill) {
+  const canvasRad = (-cell.angleDeg * Math.PI) / 180;
+  const speedCurve = clamp(Number(params.speedCurve ?? 1.0), 0.35, 3.0);
+  const vFactor = Math.pow(cell.speedNorm, speedCurve);
+  const dMode = params.dotsSpeedMode || 'spacing';
+
+  const baseDiam = clamp(Number(params.dotSizePct ?? 22), 8, 40) / 100 * S;
+  const baseSpacing = clamp(Number(params.dotSpacingPct ?? 36), 14, 70) / 100 * S;
+
+  let rBack = baseDiam * 0.5;
+  let rFront = baseDiam * 0.5;
+  let halfSep = baseSpacing * 0.5;
+
+  if (dMode === 'spacing') {
+    // Rýchlosť rozťahuje oba body ďalej od seba (pomalé = tesne pri sebe, rýchle = široký rozstup)
+    const minSep = Math.max(baseDiam * 1.08, baseSpacing * 0.62);
+    const maxSep = Math.min(S * 0.68, Math.max(minSep + 2, baseSpacing * 1.48));
+    halfSep = lerp(minSep, maxSep, vFactor) * 0.5;
+  } else if (dMode === 'size') {
+    const r = lerp(baseDiam * 0.30, baseDiam * 0.68, vFactor);
+    rBack = r;
+    rFront = r;
+  } else if (dMode === 'asymmetric') {
+    // Predný bod rastie s rýchlosťou (okamžite čitateľný smer jazdy aj rýchlosť!)
+    rBack = baseDiam * 0.36;
+    rFront = lerp(baseDiam * 0.36, baseDiam * 0.68, vFactor);
+  }
+
+  // Ochrana, aby kruhy nevyliezali z bunky ani pri vodorovnom/zvislom sklone
+  const maxCenterOff = Math.max(0, S * 0.45 - Math.max(rBack, rFront));
+  halfSep = Math.min(halfSep, maxCenterOff);
+
+  ctx.translate(cx, cy);
+  ctx.rotate(canvasRad);
+  ctx.fillStyle = fgFill;
+
+  ctx.beginPath();
+  ctx.arc(-halfSep, 0, Math.max(0.8, rBack), 0, Math.PI * 2);
+  ctx.arc(halfSep, 0, Math.max(0.8, rFront), 0, Math.PI * 2);
+  ctx.fill();
+}
+
 /**
  * Hlavná vykresľovacia funkcia vrstvy Štvorčeková matica (náhľad, 60fps animácia aj ostrý B1).
  */
@@ -799,7 +951,7 @@ export function drawMatrixLayerToCtx(ctx, W, H, trackOrPoints, layer, showFooter
   const stops = resolvePaletteStops(params);
   const enabledStops = params.enabledStops || [true, true, true, true];
   const activeStopCount = Math.max(1, enabledStops.filter(Boolean).length);
-  const cellColorsT = buildCellColorValues(meta.cells, params, activeStopCount);
+  const cellColorsT = buildCellColorValues(meta.cells, params, activeStopCount, meta.globalCdf);
   const readOrder = params.readOrder || 'ltr-rows';
   const cellStyle = params.cellStyle || 'arrow';
   const fgMode = params.arrowColorMode || 'auto-contrast';
@@ -863,6 +1015,10 @@ export function drawMatrixLayerToCtx(ctx, W, H, trackOrPoints, layer, showFooter
       drawHorizonGlyph(ctx, cx, cy, S, cell, params, fgFill);
     } else if (cellStyle === 'corner-wedge') {
       drawCornerWedgeGlyph(ctx, x0, y0, cw, ch, cell, params, fgFill);
+    } else if (cellStyle === 'dart') {
+      drawDartGlyph(ctx, cx, cy, S, cell, params, fgFill);
+    } else if (cellStyle === 'dots') {
+      drawDotsGlyph(ctx, cx, cy, S, cell, params, fgFill);
     } else {
       drawArrowGlyph(ctx, cx, cy, S, cell, params, fgFill);
     }
