@@ -8,7 +8,7 @@ import { getDefaultGazeParams } from '../modules/layers/gaze-layer.js?v=2.13.2';
 import { getDefaultShapesParams } from '../modules/layers/shapes-layer.js?v=2.13';
 import { getDefaultVectorParams } from '../modules/layers/vector-renderer.js?v=2.13';
 import { getDefaultOpticParams } from '../modules/layers/optic-layer.js?v=2.14.2';
-import { getDefaultMatrixParams } from '../modules/layers/matrix-layer.js?v=2.16.1';
+import { getDefaultMatrixParams } from '../modules/layers/matrix-layer.js?v=2.17';
 
 export const BLEND_MODES = [
   { value: 'source-over', label: 'Normálny (source-over)' },
@@ -163,6 +163,15 @@ export function createLayer(type, overrides = {}) {
     mergedParams.enabledStops = (Array.isArray(ovP.enabledStops) && ovP.enabledStops.length === 4 && ovP.enabledStops.some(Boolean))
       ? ovP.enabledStops.map(Boolean)
       : (base.params.enabledStops ? base.params.enabledStops.slice() : [true, true, true, true]);
+    if (type === 'matrix') {
+      mergedParams.fgCustomColors = {
+        ...(base.params.fgCustomColors || {}),
+        ...(ovP.fgCustomColors && typeof ovP.fgCustomColors === 'object' ? ovP.fgCustomColors : {})
+      };
+      mergedParams.fgEnabledStops = (Array.isArray(ovP.fgEnabledStops) && ovP.fgEnabledStops.length === 4 && ovP.fgEnabledStops.some(Boolean))
+        ? ovP.fgEnabledStops.map(Boolean)
+        : (base.params.fgEnabledStops ? base.params.fgEnabledStops.slice() : [true, true, true, true]);
+    }
   }
 
   return { ...base, ...ov, params: mergedParams };

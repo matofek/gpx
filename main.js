@@ -7,10 +7,10 @@ import { bus, EVENTS } from './core/events.js';
 import { registry } from './core/registry.js';
 import { saveStoredTracks, loadStoredTracks, clearStoredTracks, savePrefs, loadPrefs } from './core/persistence.js';
 import { gpxStore, parseGpxXml, buildFullTrack } from './core/gpx-store.js?v=2.13';
-import { layerStack, BLEND_MODES, LAYER_TYPE_META } from './core/layer-stack.js?v=2.16.1';
+import { layerStack, BLEND_MODES, LAYER_TYPE_META } from './core/layer-stack.js?v=2.17';
 import { stepSlitSimulation, updateBladeEdgeMask } from './core/slit-engine.js?v=2.13';
 import { getScannerMaxCursor } from './core/slit-geometry.js';
-import { Compositor, getExportDimensions } from './core/compositor.js?v=2.16.1';
+import { Compositor, getExportDimensions } from './core/compositor.js?v=2.17';
 import { buildSchemaControls } from './core/ui-builder.js';
 
 import { register as regImpasto } from './modules/brushes/impasto.js';
@@ -27,10 +27,10 @@ import { register as regBleed, bleedLayerPlugin } from './modules/layers/bleed-l
 import { register as regPowder, powderLayerPlugin } from './modules/layers/powder-layer.js?v=2.13';
 import { register as regShapes, getDefaultShapesParams } from './modules/layers/shapes-layer.js?v=2.13';
 import { register as regOptic, getDefaultOpticParams, resolveOpticGeometry } from './modules/layers/optic-layer.js?v=2.14.2';
-import { register as regMatrix, getDefaultMatrixParams } from './modules/layers/matrix-layer.js?v=2.16.1';
+import { register as regMatrix, getDefaultMatrixParams } from './modules/layers/matrix-layer.js?v=2.17';
 import { getDefaultVectorParams } from './modules/layers/vector-renderer.js?v=2.13';
-import { HistoryManager } from './core/history.js?v=2.13';
-import { loadCustomFontFile, ensureLayerFontsLoaded } from './core/font-manager.js?v=2.13';
+import { HistoryManager } from './core/history.js?v=2.17';
+import { loadCustomFontFile, ensureLayerFontsLoaded } from './core/font-manager.js?v=2.17';
 import {
   register as regGaze, getDefaultGazeParams, computeGazeAngleDeg,
   resolveGazeTarget, canvasPointToTargetOffset, isGazeTargetUsed, computeGazeProximityAtPoint
@@ -1466,11 +1466,14 @@ function renderMatrixInspector(layer) {
   if (!layer.params) layer.params = {};
   mergeDefaultsInPlace(layer.params, getDefaultMatrixParams());
   const p = layer.params;
-  if (!p.customColors) p.customColors = { ...getDefaultMatrixParams().customColors };
+  const defs = getDefaultMatrixParams();
+  if (!p.customColors) p.customColors = { ...defs.customColors };
   if (!Array.isArray(p.enabledStops) || p.enabledStops.length !== 4) p.enabledStops = [true, true, true, true];
+  if (!p.fgCustomColors) p.fgCustomColors = { ...defs.fgCustomColors };
+  if (!Array.isArray(p.fgEnabledStops) || p.fgEnabledStops.length !== 4) p.fgEnabledStops = [true, true, true, true];
 
   const formatMetaText = (m) => {
-    if (!m || !m.totalCells) return 'Bezškárová matica štvorčekov s telemetrickými tvarmi';
+    if (!m || !m.totalCells) return 'Bezškárová matica štvorčekov s telemetrickými tvarmi & typografiou';
     const stepStr = m.metersPerCell >= 1000
       ? `${(m.metersPerCell / 1000).toFixed(2)} km / bunka`
       : `${Math.round(m.metersPerCell)} m / bunka`;
@@ -1498,8 +1501,22 @@ function renderMatrixInspector(layer) {
   const isDots = style === 'dots';
   const isHorizon = style === 'horizon';
   const isWedge = style === 'corner-wedge';
-  const isCustomFg = (p.arrowColorMode === 'custom' || p.arrowColorMode === 'custom-invert');
+  const isTypo = style === 'typo';
+
+  const fgMode = p.arrowColorMode || 'auto-contrast';
+  const isCustomFg = (fgMode === 'custom' || fgMode === 'custom-invert');
+  const isTelemetryFg = (fgMode === 'telemetry');
   const isPlayingThis = app.matrixPlaying && app.matrixAnimLayerId === layer.id;
+
+  const metricOptsHtml = (cur) => `
+    <option value="grade" ${cur === 'grade' ? 'selected' : ''}>Sklon terénu (%)</option>
+    <option value="speed" ${cur === 'speed' ? 'selected' : ''}>Rýchlosť (GPX km/h)</option>
+    <option value="ele" ${cur === 'ele' ? 'selected' : ''}>Nadmorská výška (m)</option>
+    <option value="hr" ${cur === 'hr' ? 'selected' : ''}>Srdcový tep (HR bpm)</option>
+    <option value="curvature" ${cur === 'curvature' ? 'selected' : ''}>Krivosť zákrut</option>
+    <option value="decel" ${cur === 'decel' ? 'selected' : ''}>Brzdné zóny (Δv)</option>
+    <option value="progress" ${cur === 'progress' ? 'selected' : ''}>Priebeh trasy (štart → cieľ)</option>
+  `;
 
   // Sekcia A: Štýl bunky, Matica štvorčekov & Sklon -> Uhol
   const secA = document.createElement('div');
@@ -1518,6 +1535,7 @@ function renderMatrixInspector(layer) {
         <option value="dots" ${isDots ? 'selected' : ''}>3. Dvojbodka (dva kruhy v osi sklonu)</option>
         <option value="horizon" ${isHorizon ? 'selected' : ''}>4. Stredový horizont (50:50 / posun plochy)</option>
         <option value="corner-wedge" ${isWedge ? 'selected' : ''}>5. Klin z rohu (rastúca hmota kopca)</option>
+        <option value="typo" ${isTypo ? 'selected' : ''}>6. Typografia (Znaky &amp; Variabilný font)</option>
       </select>
     </div>
     <div class="control-group">
@@ -1541,7 +1559,7 @@ function renderMatrixInspector(layer) {
       </select>
     </div>
     <div class="control-group control-divider">
-      <label class="control-label" style="display:block; margin-bottom:4px;">Prepočet sklonu GPX na uhol</label>
+      <label class="control-label" style="display:block; margin-bottom:4px;">Prepočet sklonu GPX na uhol / náklon</label>
       <select id="matAngleMode">
         <option value="zero-horizontal" ${(p.angleMode || 'zero-horizontal') === 'zero-horizontal' ? 'selected' : ''}>0 % = vodorovne · max stúpanie ↑ · max zjazd ↓</option>
         <option value="relative-full" ${p.angleMode === 'relative-full' ? 'selected' : ''}>Roztiahnuť celý rozsah (min ↓ až max ↑)</option>
@@ -1570,22 +1588,128 @@ function renderMatrixInspector(layer) {
   secA.querySelector('#matAngleMode').addEventListener('change', (e) => { p.angleMode = e.target.value; triggerUpdate(); });
   secA.querySelector('#matSmooth').addEventListener('input', (e) => { p.gradeSmoothing = +e.target.value; secA.querySelector('#matSmoothVal').textContent = `${p.gradeSmoothing}`; triggerDebounced(); });
 
-  // Sekcia B: Tvar prvku (Šípka / Špic / Dvojbodka / Horizont / Klin) & WCAG Auto-kontrast farby
+  // Sekcia B: Tvar prvku / Typografia & Nezávislá farba popredia
   const secB = document.createElement('div');
   secB.className = 'section';
-  const secBTitle = isArrow ? 'Tvar šípky &amp; WCAG Kontrast'
-    : isDart ? 'Plávajúci trojuholník &amp; WCAG Kontrast'
-    : isDots ? 'Dvojbodka &amp; WCAG Kontrast'
+  const secBTitle = isArrow ? 'Tvar šípky &amp; Farba popredia'
+    : isDart ? 'Plávajúci trojuholník &amp; Farba'
+    : isDots ? 'Dvojbodka &amp; Farba'
     : isHorizon ? 'Horizont &amp; Geometria rýchlosti'
-    : 'Klin z rohu &amp; WCAG Kontrast';
+    : isWedge ? 'Klin z rohu &amp; Farba'
+    : 'Typografia (Znaky &amp; Variabilný font)';
 
   const hideSpeedCurve = ((isArrow || isDart) && p.arrowShapeMode === 'fixed')
     || (isDots && (p.dotsSpeedMode || 'spacing') === 'none')
     || (isHorizon && p.horizonSpeedMode === 'none')
-    || (isWedge && (p.wedgeSpeedMode || 'none') === 'none');
+    || (isWedge && (p.wedgeSpeedMode || 'none') === 'none')
+    || (isTypo && (p.typoWeightMode || 'speed') !== 'speed');
+
+  const fgCc = p.fgCustomColors;
+  const fgEn = p.fgEnabledStops;
+  const fgLabel = isTypo ? 'znaky' : (isArrow ? 'šípka' : (isDart ? 'trojuholník' : (isDots ? 'dvojbodka' : 'druhá plocha')));
 
   secB.innerHTML = `
     <div class="section-head"><span class="section-title">${secBTitle}</span></div>
+
+    <div id="matTypoOpts" class="${isTypo ? '' : 'hidden'}">
+      <div class="control-group">
+        <label class="control-label" style="display:block; margin-bottom:4px;">Obsah buniek</label>
+        <select id="matTypoSource">
+          <option value="text" ${(p.typoSource || 'text') === 'text' ? 'selected' : ''}>Vlastný text (písmeno, slovo, veta)</option>
+          <option value="metric-grade" ${p.typoSource === 'metric-grade' ? 'selected' : ''}>Živé číslo: sklon terénu (%)</option>
+          <option value="metric-speed" ${p.typoSource === 'metric-speed' ? 'selected' : ''}>Živé číslo: rýchlosť (km/h)</option>
+          <option value="metric-ele" ${p.typoSource === 'metric-ele' ? 'selected' : ''}>Živé číslo: nadmorská výška (m)</option>
+        </select>
+      </div>
+      <div id="matTypoTextWrap" class="${(p.typoSource || 'text') === 'text' ? '' : 'hidden'}">
+        <div class="control-group">
+          <label class="control-label" style="display:block; margin-bottom:4px;">Text / znaky pre maticu</label>
+          <input type="text" id="matTypoText" value="${escapeHtml(p.typoText ?? 'ŠTRBINA // ')}" placeholder="Napr. A, 0, PORT DE VALLDEMOSSA " />
+        </div>
+        <label class="check-row" style="margin-bottom:8px;"><input type="checkbox" id="matTypoSpaces" ${p.typoPreserveSpaces !== false ? 'checked' : ''} />Medzera nechá prázdnu bunku</label>
+      </div>
+
+      <div class="control-group control-divider">
+        <label class="control-label" style="display:block; margin-bottom:4px;">Variabilný font (os hrúbky wght)</label>
+        <select id="matTypoFont">
+          <option value="inter" ${(p.typoFontPreset || 'inter') === 'inter' ? 'selected' : ''}>Inter Variable (100–900 · neo-grotesk)</option>
+          <option value="jetbrains" ${p.typoFontPreset === 'jetbrains' ? 'selected' : ''}>JetBrains Mono Variable (100–800 · mono)</option>
+          <option value="space" ${p.typoFontPreset === 'space' ? 'selected' : ''}>Space Grotesk Variable (300–700 · display)</option>
+          <option value="custom" ${p.typoFontPreset === 'custom' ? 'selected' : ''}>Vlastný nahraný font${p.typoFontName ? ` (${escapeHtml(p.typoFontName)})` : ''}</option>
+        </select>
+        <div style="display:flex; gap:6px; margin-top:6px;">
+          <button type="button" id="btnUploadMatrixFont" class="sm" style="flex:1;">↑ Nahrať vlastný / variabilný font (.ttf / .otf / .woff2)</button>
+          <button type="button" id="btnClearMatrixFont" class="sm danger ${p.typoFontDataUrl ? '' : 'hidden'}" title="Odstrániť vlastný font">✕</button>
+          <input type="file" id="matTypoFontInput" accept=".ttf,.otf,.woff,.woff2,font/ttf,font/otf,font/woff,font/woff2" class="hidden" />
+        </div>
+      </div>
+
+      <div class="control-group control-divider">
+        <label class="control-label" style="display:block; margin-bottom:4px;">Hrúbku písma (wght) riadi</label>
+        <select id="matTypoWMode">
+          <option value="speed" ${(p.typoWeightMode || 'speed') === 'speed' ? 'selected' : ''}>Rýchlosť (pomalé tenké ↔ rýchle tučné)</option>
+          <option value="grade" ${p.typoWeightMode === 'grade' ? 'selected' : ''}>Strmosť sklonu (rovinka tenká ↔ kopec tučný)</option>
+          <option value="fixed" ${p.typoWeightMode === 'fixed' ? 'selected' : ''}>Pevná hrúbka rezu</option>
+        </select>
+      </div>
+      <div id="matTypoWVarWrap" class="${p.typoWeightMode === 'fixed' ? 'hidden' : ''}">
+        <div class="grid-2" style="margin-bottom:8px;">
+          <div class="control-group">
+            <div class="control-row"><label class="control-label">Min wght</label><span class="control-val" id="matWMinVal">${p.typoWeightMin ?? 150}</span></div>
+            <input type="range" id="matWMin" min="100" max="800" step="10" value="${p.typoWeightMin ?? 150}" />
+          </div>
+          <div class="control-group">
+            <div class="control-row"><label class="control-label">Max wght</label><span class="control-val" id="matWMaxVal">${p.typoWeightMax ?? 900}</span></div>
+            <input type="range" id="matWMax" min="200" max="900" step="10" value="${p.typoWeightMax ?? 900}" />
+          </div>
+        </div>
+      </div>
+      <div id="matTypoWFixWrap" class="${p.typoWeightMode === 'fixed' ? '' : 'hidden'}">
+        <div class="control-group">
+          <div class="control-row"><label class="control-label">Pevná hrúbka (wght)</label><span class="control-val" id="matWFixVal">${p.typoWeightFixed ?? 600}</span></div>
+          <input type="range" id="matWFix" min="100" max="900" step="10" value="${p.typoWeightFixed ?? 600}" />
+        </div>
+      </div>
+
+      <div class="grid-2 control-divider" style="margin-bottom:8px;">
+        <div class="control-group">
+          <label class="control-label" style="display:block; margin-bottom:4px;">Náklon podľa sklonu</label>
+          <select id="matTypoTiltMode">
+            <option value="rotate" ${(p.typoTiltMode || 'rotate') === 'rotate' ? 'selected' : ''}>Rotácia (ako šípka)</option>
+            <option value="slant" ${p.typoTiltMode === 'slant' ? 'selected' : ''}>Skosenie (kurzíva / slant)</option>
+            <option value="none" ${p.typoTiltMode === 'none' ? 'selected' : ''}>Bez náklonu (rovne)</option>
+          </select>
+        </div>
+        <div class="control-group ${(p.typoTiltMode || 'rotate') === 'none' ? 'hidden' : ''}">
+          <div class="control-row"><label class="control-label">Max náklon</label><span class="control-val" id="matTiltVal">${p.typoMaxTilt ?? 45}°</span></div>
+          <input type="range" id="matTilt" min="0" max="${p.typoTiltMode === 'slant' ? 50 : 90}" step="1" value="${Math.min(p.typoTiltMode === 'slant' ? 50 : 90, p.typoMaxTilt ?? 45)}" />
+        </div>
+      </div>
+
+      <div class="control-group">
+        <div class="control-row"><label class="control-label">Veľkosť písma (% bunky)</label><span class="control-val" id="matTypoSizeVal">${p.typoSizePct ?? 88}%</span></div>
+        <input type="range" id="matTypoSize" min="25" max="280" step="2" value="${p.typoSizePct ?? 88}" />
+      </div>
+      <div class="grid-2" style="margin-bottom:8px;">
+        <div class="control-group">
+          <label class="control-label" style="display:block; margin-bottom:4px;">Presah cez mriežku</label>
+          <select id="matTypoOverflow">
+            <option value="clip" ${(p.typoOverflow || 'clip') === 'clip' ? 'selected' : ''}>Skryť v bunke (tvrdý orez)</option>
+            <option value="overflow" ${p.typoOverflow === 'overflow' ? 'selected' : ''}>Prelezie mriežku (presah)</option>
+          </select>
+        </div>
+        <div class="control-group">
+          <label class="control-label" style="display:block; margin-bottom:4px;">Prelínanie znakov</label>
+          <select id="matTypoCharBlend">
+            <option value="source-over" ${(p.typoCharBlend || 'source-over') === 'source-over' ? 'selected' : ''}>Normálne</option>
+            <option value="multiply" ${p.typoCharBlend === 'multiply' ? 'selected' : ''}>Násobenie (multiply)</option>
+            <option value="screen" ${p.typoCharBlend === 'screen' ? 'selected' : ''}>Závoj (screen)</option>
+            <option value="overlay" ${p.typoCharBlend === 'overlay' ? 'selected' : ''}>Prekrytie (overlay)</option>
+            <option value="difference" ${p.typoCharBlend === 'difference' ? 'selected' : ''}>Rozdiel (difference)</option>
+          </select>
+        </div>
+      </div>
+    </div>
 
     <div id="matArrowDartOpts" class="${(isArrow || isDart) ? '' : 'hidden'}">
       <div class="control-group">
@@ -1682,22 +1806,131 @@ function renderMatrixInspector(layer) {
     </div>
 
     <div class="control-group control-divider">
-      <label class="control-label" style="display:block; margin-bottom:4px;">Farba grafiky (${isArrow ? 'šípka' : (isDart ? 'trojuholník' : (isDots ? 'dvojbodka' : 'druhá plocha'))})</label>
+      <label class="control-label" style="display:block; margin-bottom:4px;">Farba grafiky (${fgLabel})</label>
       <select id="matArrowColMode">
-        <option value="auto-contrast" ${(p.arrowColorMode || 'auto-contrast') === 'auto-contrast' ? 'selected' : ''}>Auto kontrast (presný WCAG čierna / biela)</option>
-        <option value="custom-invert" ${p.arrowColorMode === 'custom-invert' ? 'selected' : ''}>Vlastná farba + auto-inverzia (čierna na čiernej → biela)</option>
-        <option value="palette-pair" ${p.arrowColorMode === 'palette-pair' ? 'selected' : ''}>Kontrastná dvojica z aktívnej palety</option>
-        <option value="white" ${p.arrowColorMode === 'white' ? 'selected' : ''}>Vždy čistá biela</option>
-        <option value="custom" ${p.arrowColorMode === 'custom' ? 'selected' : ''}>Pevná vlastná farba (bez inverzie)</option>
+        <option value="auto-contrast" ${fgMode === 'auto-contrast' ? 'selected' : ''}>Auto kontrast (presný WCAG čierna / biela)</option>
+        <option value="custom-invert" ${fgMode === 'custom-invert' ? 'selected' : ''}>Vlastná farba + auto-inverzia (čierna na čiernej → biela)</option>
+        <option value="telemetry" ${fgMode === 'telemetry' ? 'selected' : ''}>Telemetria jazdy (nezávislá paleta)</option>
+        <option value="palette-pair" ${fgMode === 'palette-pair' ? 'selected' : ''}>Kontrastná dvojica z palety pozadia</option>
+        <option value="white" ${fgMode === 'white' ? 'selected' : ''}>Vždy čistá biela</option>
+        <option value="custom" ${fgMode === 'custom' ? 'selected' : ''}>Pevná vlastná farba (bez inverzie)</option>
       </select>
       <div class="control-row ${isCustomFg ? '' : 'hidden'}" id="matArrowColRow" style="margin-top:6px;">
         <label class="control-label">Zvolená farba grafiky</label>
         <input type="color" id="matArrowColInp" value="${p.arrowColor || '#16171a'}" style="width:48px;height:24px;" />
       </div>
+
+      <div id="matFgTelemetryWrap" class="${isTelemetryFg ? '' : 'hidden'}" style="margin-top:8px; padding-top:8px; border-top:1px dashed var(--border);">
+        <div class="control-group">
+          <label class="control-label" style="display:block; margin-bottom:4px;">Farbu grafiky (${fgLabel}) riadi</label>
+          <select id="matFgMetric">${metricOptsHtml(p.fgColorMetric || 'speed')}</select>
+        </div>
+        <label class="check-row" style="margin-bottom:8px;"><input type="checkbox" id="matFgInvert" ${p.fgInvertColor ? 'checked' : ''} />Obrátiť poradie nezávislej palety</label>
+        <div class="control-group">
+          <div class="control-row"><label class="control-label">Plynulosť prechodu (${fgLabel})</label><span class="control-val" id="matFgSmoothVal">${p.fgColorSmoothness ?? 100}%</span></div>
+          <input type="range" id="matFgSmooth" min="0" max="100" step="1" value="${p.fgColorSmoothness ?? 100}" />
+        </div>
+        <div class="grid-2" style="margin-bottom:8px;">
+          <div class="control-group">
+            <label class="control-label" style="display:block; margin-bottom:4px;">Skupiny farieb</label>
+            <select id="matFgGroups">
+              <option value="0" ${Number(p.fgColorGroups ?? 0) === 0 ? 'selected' : ''}>Podľa palety (${fgEn.filter(Boolean).length})</option>
+              ${[2, 3, 4, 5, 6, 8, 10, 12].map(v => `<option value="${v}" ${Number(p.fgColorGroups ?? 0) === v ? 'selected' : ''}>${v} skupín</option>`).join('')}
+            </select>
+          </div>
+          <div class="control-group">
+            <label class="control-label" style="display:block; margin-bottom:4px;">Delenie</label>
+            <select id="matFgBinMode">
+              <option value="linear" ${(p.fgColorBinMode || 'linear') === 'linear' ? 'selected' : ''}>Lineárne (reálne)</option>
+              <option value="quantile" ${p.fgColorBinMode === 'quantile' ? 'selected' : ''}>Vyvážené (kvantily)</option>
+            </select>
+          </div>
+        </div>
+        <div class="control-group">
+          <div class="control-row"><label class="control-label">Zoskupovanie susedných (${fgLabel})</label><span class="control-val" id="matFgGrpVal">${p.fgColorGrouping ?? 0}</span></div>
+          <input type="range" id="matFgGrp" min="0" max="8" step="1" value="${p.fgColorGrouping ?? 0}" />
+        </div>
+        <div class="palette-grid" id="matFgPaletteGrid" style="margin-top:6px;">
+          ${Object.keys(DEFAULT_PALETTES).map(k => {
+            const pal = DEFAULT_PALETTES[k];
+            return `<button class="palette-btn ${p.fgPalette === k ? 'active' : ''}" data-fgpal="${k}"><div class="palette-swatches"><span style="background:${rgbToHex(pal.stops[0])}"></span><span style="background:${rgbToHex(pal.stops[1])}"></span><span style="background:${rgbToHex(pal.stops[2])}"></span><span style="background:${rgbToHex(pal.stops[3])}"></span></div><span class="palette-name">${pal.name}</span></button>`;
+          }).join('')}
+          <button class="palette-btn ${(p.fgPalette || 'custom') === 'custom' ? 'active' : ''}" data-fgpal="custom"><div class="palette-swatches" id="matFgCustomSwatch"><span style="background:${fgCc.c0}"></span><span style="background:${fgCc.c1}"></span><span style="background:${fgCc.c2}"></span><span style="background:${fgCc.c3}"></span></div><span class="palette-name">Vlastná</span></button>
+        </div>
+        <div class="control-row" style="margin-top:6px; margin-bottom:2px;"><span class="control-label">Nezávislá paleta znakov</span><span class="mono-small">klik = zap/vyp</span></div>
+        <div class="custom-colors-grid" id="matFgColorsGrid" style="grid-template-columns: repeat(4, 1fr);">
+          ${['Min', 'Str 1', 'Str 2', 'Max'].map((lbl, idx) => `<div class="color-slot ${fgEn[idx] ? '' : 'off'}" data-fg-slot="${idx}"><input type="color" id="matFgC${idx}" value="${fgCc['c' + idx]}" /><button type="button" class="color-toggle ${fgEn[idx] ? 'active' : ''}" data-fgstop="${idx}"><span class="stop-dot"></span>${lbl}</button></div>`).join('')}
+        </div>
+      </div>
     </div>
   `;
   el.layerInspector.appendChild(secB);
 
+  // Bindings for Typo controls
+  secB.querySelector('#matTypoSource').addEventListener('change', (e) => { p.typoSource = e.target.value; renderLayerInspector(); triggerUpdate(); });
+  secB.querySelector('#matTypoText').addEventListener('input', (e) => { p.typoText = e.target.value; triggerDebounced(); });
+  secB.querySelector('#matTypoSpaces').addEventListener('change', (e) => { p.typoPreserveSpaces = e.target.checked; triggerUpdate(); });
+  secB.querySelector('#matTypoFont').addEventListener('change', (e) => {
+    p.typoFontPreset = e.target.value;
+    if (p.typoFontPreset === 'custom' && !p.typoFontDataUrl) {
+      const fInp = secB.querySelector('#matTypoFontInput');
+      if (fInp) { fInp.value = ''; fInp.click(); }
+    }
+    triggerUpdate();
+  });
+  const matFontInput = secB.querySelector('#matTypoFontInput');
+  secB.querySelector('#btnUploadMatrixFont').addEventListener('click', () => { matFontInput.value = ''; matFontInput.click(); });
+  matFontInput.addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const loaded = await loadCustomFontFile(file);
+      p.typoFontFamily = loaded.family;
+      p.typoFontName = loaded.name;
+      p.typoFontDataUrl = loaded.dataUrl;
+      p.typoFontPreset = 'custom';
+      renderLayerInspector();
+      triggerUpdate();
+      commitHistory('Vlastný font matice');
+      showToast(`Nahraný font pre maticu: ${loaded.name}`);
+    } catch (err) {
+      showToast(err?.message || 'Nepodarilo sa načítať font.');
+    }
+  });
+  secB.querySelector('#btnClearMatrixFont').addEventListener('click', () => {
+    p.typoFontFamily = '';
+    p.typoFontName = '';
+    p.typoFontDataUrl = '';
+    if (p.typoFontPreset === 'custom') p.typoFontPreset = 'inter';
+    renderLayerInspector();
+    triggerUpdate();
+    commitHistory('Reset fontu matice');
+    showToast('Obnovený predvolený variabilný font Inter.');
+  });
+
+  secB.querySelector('#matTypoWMode').addEventListener('change', (e) => { p.typoWeightMode = e.target.value; renderLayerInspector(); triggerUpdate(); });
+  secB.querySelector('#matWMin').addEventListener('input', (e) => {
+    p.typoWeightMin = +e.target.value;
+    if ((p.typoWeightMax ?? 900) < p.typoWeightMin) { p.typoWeightMax = p.typoWeightMin; secB.querySelector('#matWMax').value = p.typoWeightMax; secB.querySelector('#matWMaxVal').textContent = `${p.typoWeightMax}`; }
+    secB.querySelector('#matWMinVal').textContent = `${p.typoWeightMin}`; triggerDebounced();
+  });
+  secB.querySelector('#matWMax').addEventListener('input', (e) => {
+    p.typoWeightMax = +e.target.value;
+    if ((p.typoWeightMin ?? 150) > p.typoWeightMax) { p.typoWeightMin = p.typoWeightMax; secB.querySelector('#matWMin').value = p.typoWeightMin; secB.querySelector('#matWMinVal').textContent = `${p.typoWeightMin}`; }
+    secB.querySelector('#matWMaxVal').textContent = `${p.typoWeightMax}`; triggerDebounced();
+  });
+  secB.querySelector('#matWFix').addEventListener('input', (e) => { p.typoWeightFixed = +e.target.value; secB.querySelector('#matWFixVal').textContent = `${p.typoWeightFixed}`; triggerDebounced(); });
+  secB.querySelector('#matTypoTiltMode').addEventListener('change', (e) => {
+    p.typoTiltMode = e.target.value;
+    if (p.typoTiltMode === 'slant' && (p.typoMaxTilt ?? 45) > 50) p.typoMaxTilt = 35;
+    renderLayerInspector(); triggerUpdate();
+  });
+  secB.querySelector('#matTilt').addEventListener('input', (e) => { p.typoMaxTilt = +e.target.value; secB.querySelector('#matTiltVal').textContent = `${p.typoMaxTilt}°`; triggerDebounced(); });
+  secB.querySelector('#matTypoSize').addEventListener('input', (e) => { p.typoSizePct = +e.target.value; secB.querySelector('#matTypoSizeVal').textContent = `${p.typoSizePct}%`; triggerDebounced(); });
+  secB.querySelector('#matTypoOverflow').addEventListener('change', (e) => { p.typoOverflow = e.target.value; triggerUpdate(); });
+  secB.querySelector('#matTypoCharBlend').addEventListener('change', (e) => { p.typoCharBlend = e.target.value; triggerUpdate(); });
+
+  // Bindings for Arrow / Dart / Dots / Horizon / Wedge
   secB.querySelector('#matArrowShapeMode').addEventListener('change', (e) => { p.arrowShapeMode = e.target.value; renderLayerInspector(); triggerUpdate(); });
   secB.querySelector('#matFixHead').addEventListener('input', (e) => { p.fixedHeadPct = +e.target.value; secB.querySelector('#matFixHeadVal').textContent = `${p.fixedHeadPct}%`; triggerDebounced(); });
   secB.querySelector('#matHMin').addEventListener('input', (e) => {
@@ -1729,12 +1962,54 @@ function renderMatrixInspector(layer) {
   secB.querySelector('#matHorShift').addEventListener('input', (e) => { p.horizonShiftPct = +e.target.value; secB.querySelector('#matHorShiftVal').textContent = `${p.horizonShiftPct}%`; triggerDebounced(); });
   secB.querySelector('#matWedgeSpdMode').addEventListener('change', (e) => { p.wedgeSpeedMode = e.target.value; renderLayerInspector(); triggerUpdate(); });
   secB.querySelector('#matSpdCurve').addEventListener('input', (e) => { p.speedCurve = +e.target.value; secB.querySelector('#matSpdCurveVal').textContent = `${p.speedCurve.toFixed(2)}×`; triggerDebounced(); });
+
+  // Bindings for Foreground Color & Independent Telemetry Palette
   secB.querySelector('#matArrowColMode').addEventListener('change', (e) => {
     p.arrowColorMode = e.target.value;
-    secB.querySelector('#matArrowColRow').classList.toggle('hidden', p.arrowColorMode !== 'custom' && p.arrowColorMode !== 'custom-invert');
+    renderLayerInspector();
     triggerUpdate();
   });
   secB.querySelector('#matArrowColInp').addEventListener('input', (e) => { p.arrowColor = e.target.value; triggerDebounced(); });
+  secB.querySelector('#matFgMetric').addEventListener('change', (e) => { p.fgColorMetric = e.target.value; triggerUpdate(); });
+  secB.querySelector('#matFgInvert').addEventListener('change', (e) => { p.fgInvertColor = e.target.checked; triggerUpdate(); });
+  secB.querySelector('#matFgSmooth').addEventListener('input', (e) => { p.fgColorSmoothness = +e.target.value; secB.querySelector('#matFgSmoothVal').textContent = `${p.fgColorSmoothness}%`; triggerDebounced(); });
+  secB.querySelector('#matFgGroups').addEventListener('change', (e) => { p.fgColorGroups = Number(e.target.value); triggerUpdate(); });
+  secB.querySelector('#matFgBinMode').addEventListener('change', (e) => { p.fgColorBinMode = e.target.value; triggerUpdate(); });
+  secB.querySelector('#matFgGrp').addEventListener('input', (e) => { p.fgColorGrouping = +e.target.value; secB.querySelector('#matFgGrpVal').textContent = `${p.fgColorGrouping}`; triggerDebounced(); });
+
+  secB.querySelector('#matFgPaletteGrid').addEventListener('click', (e) => {
+    const btn = e.target.closest('.palette-btn'); if (!btn) return;
+    p.fgPalette = btn.dataset.fgpal;
+    if (p.fgPalette !== 'custom') {
+      const pal = DEFAULT_PALETTES[p.fgPalette];
+      p.fgCustomColors = { c0: rgbToHex(pal.stops[0]), c1: rgbToHex(pal.stops[1]), c2: rgbToHex(pal.stops[2]), c3: rgbToHex(pal.stops[3]) };
+    }
+    renderLayerInspector(); triggerUpdate();
+  });
+
+  ['matFgC0', 'matFgC1', 'matFgC2', 'matFgC3'].forEach(cid => {
+    secB.querySelector(`#${cid}`).addEventListener('input', () => {
+      p.fgCustomColors = {
+        c0: secB.querySelector('#matFgC0').value,
+        c1: secB.querySelector('#matFgC1').value,
+        c2: secB.querySelector('#matFgC2').value,
+        c3: secB.querySelector('#matFgC3').value
+      };
+      p.fgPalette = 'custom';
+      secB.querySelectorAll('#matFgPaletteGrid .palette-btn').forEach(b => b.classList.toggle('active', b.dataset.fgpal === 'custom'));
+      const spans = secB.querySelectorAll('#matFgCustomSwatch span');
+      [p.fgCustomColors.c0, p.fgCustomColors.c1, p.fgCustomColors.c2, p.fgCustomColors.c3].forEach((col, i) => { if (spans[i]) spans[i].style.background = col; });
+      triggerDebounced();
+    });
+  });
+
+  secB.querySelector('#matFgColorsGrid').addEventListener('click', (e) => {
+    const btn = e.target.closest('.color-toggle'); if (!btn) return;
+    const idx = Number(btn.dataset.fgstop);
+    if (p.fgEnabledStops[idx] && p.fgEnabledStops.filter(Boolean).length <= 1) { showToast('Aspoň jedna farba musí zostať zapnutá.'); return; }
+    p.fgEnabledStops[idx] = !p.fgEnabledStops[idx];
+    renderLayerInspector(); triggerUpdate();
+  });
 
   // Sekcia C: Animácia posuvného okna celej trasy
   const secAnim = document.createElement('div');
@@ -1807,24 +2082,20 @@ function renderMatrixInspector(layer) {
   });
   secAnim.querySelector('#btnMatAnimRec').addEventListener('click', () => toggleMatrixVideoRecord(layer));
 
-  // Sekcia D: Farba pozadia štvorčekov riadená GPX metrikou + zgrupovanie + 5-farebná paleta
+  // Sekcia D: Farba & krytie pozadia štvorčekov riadené GPX metrikou + zgrupovanie + paleta
   const secC = document.createElement('div');
   secC.className = 'section';
   const cc = p.customColors;
   const en = p.enabledStops;
   secC.innerHTML = `
-    <div class="section-head"><span class="section-title">Farba štvorčekov (GPX Metrika)</span></div>
+    <div class="section-head"><span class="section-title">Farba pozadia štvorčekov (GPX)</span></div>
+    <div class="control-group">
+      <div class="control-row"><label class="control-label">Krytie pozadia štvorčekov (0% = len znaky)</label><span class="control-val" id="matBgOpVal">${p.bgOpacity ?? 100}%</span></div>
+      <input type="range" id="matBgOp" min="0" max="100" step="1" value="${p.bgOpacity ?? 100}" />
+    </div>
     <div class="control-group">
       <label class="control-label" style="display:block; margin-bottom:4px;">Farbu pozadia štvorčeka riadi</label>
-      <select id="matColorMetric">
-        <option value="grade" ${(p.colorMetric || 'grade') === 'grade' ? 'selected' : ''}>Sklon terénu (%)</option>
-        <option value="speed" ${p.colorMetric === 'speed' ? 'selected' : ''}>Rýchlosť (GPX km/h)</option>
-        <option value="ele" ${p.colorMetric === 'ele' ? 'selected' : ''}>Nadmorská výška (m)</option>
-        <option value="hr" ${p.colorMetric === 'hr' ? 'selected' : ''}>Srdcový tep (HR bpm)</option>
-        <option value="curvature" ${p.colorMetric === 'curvature' ? 'selected' : ''}>Krivosť zákrut</option>
-        <option value="decel" ${p.colorMetric === 'decel' ? 'selected' : ''}>Brzdné zóny (Δv)</option>
-        <option value="progress" ${p.colorMetric === 'progress' ? 'selected' : ''}>Priebeh trasy (štart → cieľ)</option>
-      </select>
+      <select id="matColorMetric">${metricOptsHtml(p.colorMetric || 'grade')}</select>
     </div>
     <label class="check-row" style="margin-bottom:8px;"><input type="checkbox" id="matInvertCol" ${p.invertColor ? 'checked' : ''} />Obrátiť poradie farieb palety</label>
     <div class="control-group control-divider">
@@ -1868,6 +2139,7 @@ function renderMatrixInspector(layer) {
   `;
   el.layerInspector.appendChild(secC);
 
+  secC.querySelector('#matBgOp').addEventListener('input', (e) => { p.bgOpacity = +e.target.value; secC.querySelector('#matBgOpVal').textContent = `${p.bgOpacity}%`; triggerDebounced(); });
   secC.querySelector('#matColorMetric').addEventListener('change', (e) => { p.colorMetric = e.target.value; triggerUpdate(); });
   secC.querySelector('#matInvertCol').addEventListener('change', (e) => { p.invertColor = e.target.checked; triggerUpdate(); });
   secC.querySelector('#matColSmooth').addEventListener('input', (e) => { p.colorSmoothness = +e.target.value; secC.querySelector('#matColSmoothVal').textContent = `${p.colorSmoothness}%`; triggerDebounced(); });
@@ -1899,7 +2171,7 @@ function renderMatrixInspector(layer) {
         refreshDisplayPreservingSlits({ refreshLiveSliceIfUncommitted: false });
         return;
       }
-      secC.querySelectorAll('.palette-btn').forEach(b => b.classList.toggle('active', b.dataset.pal === 'custom'));
+      secC.querySelectorAll('#matPaletteGrid .palette-btn').forEach(b => b.classList.toggle('active', b.dataset.pal === 'custom'));
       const spans = secC.querySelectorAll('#matCustomSwatch span');
       [p.customColors.bg, p.customColors.c0, p.customColors.c1, p.customColors.c2].forEach((col, i) => { if (spans[i]) spans[i].style.background = col; });
       triggerDebounced();

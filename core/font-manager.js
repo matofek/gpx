@@ -1,6 +1,6 @@
 /* ==========================================================================
- * ŠTRBINA // GPX v2.13 — Správca vlastných fontov (FontFace API + JSON v4)
- * Podporuje .ttf, .otf, .woff a .woff2; ukladá DataURL pre export aj zálohy.
+ * ŠTRBINA // GPX v2.17 — Správca vlastných & variabilných fontov (FontFace API)
+ * Podporuje .ttf, .otf, .woff a .woff2 vrátane variabilnej osi wght (100–900).
  * ========================================================================== */
 
 const loadedByHash = new Map();
@@ -16,7 +16,8 @@ function quickHashStr(str) {
 }
 
 /**
- * Načíta vlastný font z DataURL do `document.fonts` a vráti bezpečný CSS názov rodiny.
+ * Načíta vlastný (aj variabilný) font z DataURL do `document.fonts`
+ * a zaregistruje plný rozsah hrúbky `weight: '100 900'` pre Canvas 2D.
  */
 export async function loadCustomFontFromDataUrl(dataUrl, fileName = 'custom-font') {
   if (!dataUrl || typeof dataUrl !== 'string') return '';
@@ -25,8 +26,14 @@ export async function loadCustomFontFromDataUrl(dataUrl, fileName = 'custom-font
 
   const family = `StrbinaFont_${key}`;
   try {
-    const face = new FontFace(family, `url(${dataUrl})`);
-    await face.load();
+    let face;
+    try {
+      face = new FontFace(family, `url(${dataUrl})`, { weight: '100 900', style: 'normal' });
+      await face.load();
+    } catch (_descErr) {
+      face = new FontFace(family, `url(${dataUrl})`);
+      await face.load();
+    }
     document.fonts.add(face);
     loadedByHash.set(key, family);
     return family;
@@ -73,6 +80,14 @@ export async function ensureLayerFontsLoaded(layers) {
         if (fam) p.vernierFontFamily = fam;
       } catch (_err) {
         // Ignorujeme chybný font v staršej zálohe, ostane JetBrains Mono
+      }
+    }
+    if (lyr?.type === 'matrix' && p?.typoFontDataUrl) {
+      try {
+        const fam = await loadCustomFontFromDataUrl(p.typoFontDataUrl, p.typoFontName || 'font');
+        if (fam) p.typoFontFamily = fam;
+      } catch (_err) {
+        // Ignorujeme chybný font, ostane predvolený variabilný font
       }
     }
   }

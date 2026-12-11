@@ -12,7 +12,7 @@ function clonePreservingLargeStrings(val) {
   const out = {};
   for (const k of Object.keys(val)) {
     const v = val[k];
-    if (typeof v === 'string' && (k === 'dataUrl' || k === 'vernierFontDataUrl' || v.length > 4096)) {
+    if (typeof v === 'string' && (k === 'dataUrl' || k === 'vernierFontDataUrl' || k === 'typoFontDataUrl' || v.length > 4096)) {
       out[k] = v; // Nemenný reťazec — zdieľame odkaz bez alokácie
     } else {
       out[k] = clonePreservingLargeStrings(v);
@@ -24,7 +24,7 @@ function clonePreservingLargeStrings(val) {
 /** Rýchly podpis snímky pre deduplikáciu zhodných po sebe idúcich stavov */
 function snapshotSignature(snap) {
   return JSON.stringify(snap, (k, v) => {
-    if (typeof v === 'string' && (k === 'dataUrl' || k === 'vernierFontDataUrl' || v.length > 2048)) {
+    if (typeof v === 'string' && (k === 'dataUrl' || k === 'vernierFontDataUrl' || k === 'typoFontDataUrl' || v.length > 2048)) {
       return `__STR_${v.length}_${v.slice(0, 24)}_${v.slice(-16)}`;
     }
     return v;

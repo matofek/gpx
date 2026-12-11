@@ -1,5 +1,5 @@
 /* ==========================================================================
- * ŠTRBINA // GPX v2.16.1 — Vrstva: Štvorčeková matica (Šípky, Horizont, Klin & Animácia)
+ * ŠTRBINA // GPX v2.17 — Vrstva: Štvorčeková matica (Šípky, Horizont, Klin & Animácia)
  *
  * Bezškárová mriežka presných štvorčekov (0 px medzery) s 3 geometrickými štýlmi:
  *  1. Šípka (`arrow`): dĺžka trojuholníka podľa rýchlosti ALEBO pevný jednotný tvar
@@ -27,7 +27,7 @@ export function getDefaultMatrixParams() {
     readOrder: 'ltr-rows',           // 'ltr-rows' | 'snake' | 'ttb-cols'
 
     // Štýl grafiky v štvorčeku
-    cellStyle: 'arrow',              // 'arrow' | 'dart' | 'dots' | 'horizon' | 'corner-wedge'
+    cellStyle: 'arrow',              // 'arrow' | 'dart' | 'dots' | 'horizon' | 'corner-wedge' | 'typo'
 
     // Telemetria -> Uhol (sklon)
     angleMode: 'zero-horizontal',    // 'zero-horizontal' | 'relative-full' | 'fixed-15'
@@ -54,11 +54,46 @@ export function getDefaultMatrixParams() {
     dotSpacingPct: 36,               // 16..66 (% rozstupu stredov oboch kruhov)
     dotsSpeedMode: 'spacing',        // 'none' | 'spacing' | 'size' | 'asymmetric'
 
-    // Farba grafiky (šípka / druhá plocha) + presný WCAG auto-kontrast
-    arrowColorMode: 'auto-contrast', // 'auto-contrast' | 'custom-invert' | 'palette-pair' | 'white' | 'custom'
+    // 6. Typografia (Znaky & Variabilný font)
+    typoSource: 'text',              // 'text' | 'metric-grade' | 'metric-speed' | 'metric-ele'
+    typoText: 'ŠTRBINA // ',
+    typoPreserveSpaces: true,        // true = medzera nechá prázdnu bunku
+    typoFontPreset: 'inter',         // 'inter' | 'jetbrains' | 'space' | 'custom'
+    typoFontFamily: '',              // registrovaná rodina nahraného fontu
+    typoFontName: '',                // názov súboru vlastného fontu
+    typoFontDataUrl: '',             // DataURL vlastného fontu pre JSON v4
+    typoWeightMode: 'speed',         // 'speed' | 'grade' | 'fixed'
+    typoWeightMin: 150,              // 100..800 (tenký rez pri nízkej rýchlosti)
+    typoWeightMax: 900,              // 200..900 (tučný rez pri vysokej rýchlosti)
+    typoWeightFixed: 600,            // 100..900 (pevná hrúbka rezu)
+    typoTiltMode: 'rotate',          // 'rotate' | 'slant' | 'none'
+    typoMaxTilt: 45,                 // 0..90 (° rozsah náklonu / skosenia podľa sklonu)
+    typoSizePct: 88,                 // 25..280 (% veľkosti znaku voči strane štvorčeka)
+    typoOverflow: 'clip',            // 'clip' (skryť v mriežke) | 'overflow' (prelezie mriežku)
+    typoCharBlend: 'source-over',    // 'source-over' | 'multiply' | 'screen' | 'overlay' | 'difference'
+
+    // Farba grafiky / znakov (WCAG auto-kontrast alebo nezávislá telemetrická paleta)
+    arrowColorMode: 'auto-contrast', // 'auto-contrast' | 'custom-invert' | 'telemetry' | 'palette-pair' | 'white' | 'custom'
     arrowColor: '#16171a',
 
-    // Farba pozadia štvorčekov (riadená GPX metrikou + zgrupovanie)
+    // Nezávislá paleta & telemetria pre znaky / grafiku (`arrowColorMode === 'telemetry'`)
+    fgColorMetric: 'speed',          // 'speed' | 'grade' | 'ele' | 'hr' | 'curvature' | 'decel' | 'progress'
+    fgInvertColor: false,
+    fgColorSmoothness: 100,          // 0..100 (% plynulosti prechodu nezávislej palety)
+    fgColorGroups: 0,                // 0 = podľa aktívnych uzlov | 2..12
+    fgColorGrouping: 0,              // 0..8 (zoskupovanie susedných buniek)
+    fgColorBinMode: 'linear',        // 'linear' | 'quantile'
+    fgPalette: 'custom',
+    fgCustomColors: {
+      c0: '#18181b',
+      c1: '#be123c',
+      c2: '#f97316',
+      c3: '#facc15'
+    },
+    fgEnabledStops: [true, true, true, true],
+
+    // Farba & krytie pozadia štvorčekov (riadená GPX metrikou + zgrupovanie)
+    bgOpacity: 100,                  // 0..100 (% krytia farebného pozadia buniek)
     colorMetric: 'grade',            // 'grade' | 'ele' | 'speed' | 'hr' | 'curvature' | 'decel' | 'progress'
     invertColor: false,
     colorSmoothness: 100,            // 0..100 (% plynulosti prechodu; 0 % = tvrdé ploché zóny)
@@ -96,6 +131,20 @@ function resolvePaletteStops(params) {
       hexToRgb(c.c1 || '#d95b26'),
       hexToRgb(c.c2 || '#eab978'),
       hexToRgb(c.c3 || '#d4d98c')
+    ];
+  }
+  return (DEFAULT_PALETTES[palKey] || DEFAULT_PALETTES.swiss).stops;
+}
+
+function resolveFgPaletteStops(params) {
+  const palKey = params?.fgPalette || 'custom';
+  if (palKey === 'custom' && params?.fgCustomColors) {
+    const c = params.fgCustomColors;
+    return [
+      hexToRgb(c.c0 || '#18181b'),
+      hexToRgb(c.c1 || '#be123c'),
+      hexToRgb(c.c2 || '#f97316'),
+      hexToRgb(c.c3 || '#facc15')
     ];
   }
   return (DEFAULT_PALETTES[palKey] || DEFAULT_PALETTES.swiss).stops;
@@ -610,17 +659,17 @@ function computeQuantileRanks(vals) {
   return ranks;
 }
 
-function buildCellColorValues(cells, params, activeStopCount, globalCdf = null) {
+function buildCellColorValues(cells, cfg, activeStopCount, globalCdf = null, windowPct = 100) {
   const n = cells.length;
-  const metric = params.colorMetric || 'grade';
-  const invert = !!params.invertColor;
+  const metric = cfg.metric || 'grade';
+  const invert = !!cfg.invert;
 
   const raw = new Float64Array(n);
   for (let i = 0; i < n; i++) {
     raw[i] = resolveCellColorMetric(cells[i], metric, invert);
   }
 
-  const grpRad = clamp(Math.round(params.colorGrouping ?? 0), 0, 8);
+  const grpRad = clamp(Math.round(cfg.grouping ?? 0), 0, 8);
   let grouped = raw;
   if (grpRad > 0 && n > 2) {
     grouped = new Float64Array(n);
@@ -635,7 +684,7 @@ function buildCellColorValues(cells, params, activeStopCount, globalCdf = null) 
       }
       grouped[i] = sum / Math.max(1e-6, wSum);
     }
-    if ((params.windowPct ?? 100) >= 99.5) {
+    if (windowPct >= 99.5) {
       let gMin = Infinity, gMax = -Infinity;
       for (let i = 0; i < n; i++) {
         if (grouped[i] < gMin) gMin = grouped[i];
@@ -649,7 +698,7 @@ function buildCellColorValues(cells, params, activeStopCount, globalCdf = null) 
   }
 
   let mapped = grouped;
-  if (params.colorBinMode === 'quantile') {
+  if (cfg.binMode === 'quantile') {
     const cdfArr = globalCdf ? globalCdf[metric] : null;
     if (cdfArr && cdfArr.length >= 2) {
       mapped = new Float64Array(n);
@@ -660,9 +709,9 @@ function buildCellColorValues(cells, params, activeStopCount, globalCdf = null) 
       mapped = computeQuantileRanks(grouped);
     }
   }
-  const requestedGroups = Math.round(Number(params.colorGroups ?? 0));
+  const requestedGroups = Math.round(Number(cfg.groups ?? 0));
   const groups = requestedGroups >= 2 ? clamp(requestedGroups, 2, 12) : Math.max(1, activeStopCount);
-  const smoothness = clamp(Number(params.colorSmoothness ?? 100) / 100, 0, 1);
+  const smoothness = clamp(Number(cfg.smoothness ?? 100) / 100, 0, 1);
 
   const out = new Float64Array(n);
   for (let i = 0; i < n; i++) {
@@ -918,8 +967,120 @@ function drawDotsGlyph(ctx, cx, cy, S, cell, params, fgFill) {
   ctx.fill();
 }
 
+/** Vráti CSS font stack pre variabilnú typografiu matice */
+function resolveMatrixFontStack(params) {
+  const preset = params.typoFontPreset || 'inter';
+  if (preset === 'custom' && params.typoFontFamily) {
+    return `"${params.typoFontFamily}", "Inter", system-ui, sans-serif`;
+  }
+  if (preset === 'jetbrains') {
+    return '"JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace';
+  }
+  if (preset === 'space') {
+    return '"Space Grotesk", "Inter", system-ui, sans-serif';
+  }
+  return '"Inter", system-ui, -apple-system, sans-serif';
+}
+
+/** Pripraví pole znakov z textového políčka (Unicode-safe) */
+function buildTypoCharList(params) {
+  let raw = typeof params.typoText === 'string' ? params.typoText : 'ŠTRBINA // ';
+  if (!raw.length) raw = 'A';
+  if (params.typoPreserveSpaces === false) {
+    const stripped = raw.replace(/\s+/g, '');
+    raw = stripped.length ? stripped : 'A';
+  }
+  return Array.from(raw);
+}
+
+/** Zvolí reťazec pre konkrétnu bunku `k` (text alebo živé telemetrické číslo) */
+function resolveCellTypoString(cell, k, params, charList) {
+  const src = params.typoSource || 'text';
+  if (src === 'metric-grade') {
+    const g = Math.round(cell.grade ?? 0);
+    return g > 0 ? `+${g}` : `${g}`;
+  }
+  if (src === 'metric-speed') {
+    return `${Math.round(cell.speed ?? 0)}`;
+  }
+  if (src === 'metric-ele') {
+    return `${Math.round(cell.ele ?? 0)}`;
+  }
+  if (!charList || charList.length === 0) return '';
+  return charList[k % charList.length];
+}
+
+/** Štýl 6: Typografia — Znak / číslo s variabilnou hrúbkou (wght) a náklonom podľa sklonu */
+function drawTypoGlyph(ctx, cx, cy, S, cell, k, params, fgFill, fontStack, charList, capOffsetCache) {
+  const txt = resolveCellTypoString(cell, k, params, charList);
+  if (!txt || txt === ' ' || txt === '\t' || txt === '\n') return;
+
+  const sizePct = clamp(Number(params.typoSizePct ?? 88), 20, 300) / 100;
+  // Viacznakové telemetrické čísla (napr. "352") opticky prispôsobíme, aby sa pekne zmestili do bunky
+  const lenScale = txt.length <= 1 ? 1.0 : (txt.length === 2 ? 0.66 : (txt.length === 3 ? 0.48 : 0.38));
+  const fontPx = Math.max(4, S * sizePct * lenScale);
+
+  // Variabilná hrúbka písma (wght 100..900)
+  const wMode = params.typoWeightMode || 'speed';
+  const speedCurve = clamp(Number(params.speedCurve ?? 1.0), 0.35, 3.0);
+  let weight;
+  if (wMode === 'fixed') {
+    weight = clamp(Number(params.typoWeightFixed ?? 600), 100, 900);
+  } else {
+    const wMin = clamp(Number(params.typoWeightMin ?? 150), 100, 900);
+    const wMax = clamp(Number(params.typoWeightMax ?? 900), 100, 900);
+    const normVal = wMode === 'grade'
+      ? clamp(Math.abs(cell.angleDeg) / 90, 0, 1)
+      : Math.pow(cell.speedNorm, speedCurve);
+    // Kvantizácia po 10 jednotkách wght zrýchli kešovanie glyfov v prehliadači pri 60fps animácii
+    weight = Math.round(lerp(wMin, wMax, normVal) / 10) * 10;
+  }
+  weight = clamp(weight, 100, 900);
+
+  // Náklon podľa sklonu GPX (rovnaký uhol ako šípka): rotácia alebo typografické skosenie (slant)
+  const tiltMode = params.typoTiltMode || 'rotate';
+  const maxTilt = clamp(Number(params.typoMaxTilt ?? 45), 0, 90);
+  const slopeFrac = clamp(cell.angleDeg / 90, -1, 1);
+
+  ctx.translate(cx, cy);
+  if (tiltMode === 'rotate' && maxTilt > 0.2) {
+    const rotRad = (-slopeFrac * maxTilt * Math.PI) / 180;
+    ctx.rotate(rotRad);
+  } else if (tiltMode === 'slant' && maxTilt > 0.2) {
+    const slantDeg = clamp(slopeFrac * Math.min(55, maxTilt), -55, 55);
+    const shearX = -Math.tan((slantDeg * Math.PI) / 180);
+    ctx.transform(1, 0, shearX, 1, 0, 0);
+  }
+
+  ctx.font = `${weight} ${fontPx.toFixed(1)}px ${fontStack}`;
+  ctx.fillStyle = fgFill;
+  ctx.textAlign = 'center';
+
+  // Optické vycentrovanie na výšku verzálky 'H' (stabilná vodorovná os bez poskakovania písmen)
+  const capKey = `${weight}_${Math.round(fontPx)}`;
+  let capOffset = capOffsetCache.get(capKey);
+  if (capOffset === undefined) {
+    const m = ctx.measureText('H');
+    if (typeof m.actualBoundingBoxAscent === 'number' && m.actualBoundingBoxAscent > 0) {
+      capOffset = (m.actualBoundingBoxAscent - (m.actualBoundingBoxDescent || 0)) * 0.5;
+    } else {
+      capOffset = null;
+    }
+    capOffsetCache.set(capKey, capOffset);
+  }
+
+  if (capOffset !== null) {
+    ctx.textBaseline = 'alphabetic';
+    ctx.fillText(txt, 0, capOffset);
+  } else {
+    ctx.textBaseline = 'middle';
+    ctx.fillText(txt, 0, 0);
+  }
+}
+
 /**
- * Hlavná vykresľovacia funkcia vrstvy Štvorčeková matica (náhľad, 60fps animácia aj ostrý B1).
+ * Hlavná 2-priechodová vykresľovacia funkcia vrstvy Štvorčeková matica
+ * (1. priechod: pozadia štvorčekov s `bgOpacity`; 2. priechod: grafika / typografia s clip/overflow).
  */
 export function drawMatrixLayerToCtx(ctx, W, H, trackOrPoints, layer, showFooter = false) {
   const params = { ...getDefaultMatrixParams(), ...(layer.params || {}) };
@@ -948,25 +1109,52 @@ export function drawMatrixLayerToCtx(ctx, W, H, trackOrPoints, layer, showFooter
     };
   }
 
+  const windowPct = clamp(Number(params.windowPct ?? 100), 4, 100);
   const stops = resolvePaletteStops(params);
   const enabledStops = params.enabledStops || [true, true, true, true];
   const activeStopCount = Math.max(1, enabledStops.filter(Boolean).length);
-  const cellColorsT = buildCellColorValues(meta.cells, params, activeStopCount, meta.globalCdf);
+  const cellColorsT = buildCellColorValues(meta.cells, {
+    metric: params.colorMetric || 'grade',
+    invert: !!params.invertColor,
+    grouping: params.colorGrouping ?? 0,
+    binMode: params.colorBinMode || 'linear',
+    groups: params.colorGroups ?? 0,
+    smoothness: params.colorSmoothness ?? 100
+  }, activeStopCount, meta.globalCdf, windowPct);
+
+  const fgMode = params.arrowColorMode || 'auto-contrast';
+  const useFgTelemetry = fgMode === 'telemetry';
+  let fgStops = null, fgEnabledStops = null, fgColorsT = null;
+  if (useFgTelemetry) {
+    fgStops = resolveFgPaletteStops(params);
+    fgEnabledStops = params.fgEnabledStops || [true, true, true, true];
+    const activeFgCount = Math.max(1, fgEnabledStops.filter(Boolean).length);
+    fgColorsT = buildCellColorValues(meta.cells, {
+      metric: params.fgColorMetric || 'speed',
+      invert: !!params.fgInvertColor,
+      grouping: params.fgColorGrouping ?? 0,
+      binMode: params.fgColorBinMode || 'linear',
+      groups: params.fgColorGroups ?? 0,
+      smoothness: params.fgColorSmoothness ?? 100
+    }, activeFgCount, meta.globalCdf, windowPct);
+  }
+
   const readOrder = params.readOrder || 'ltr-rows';
   const cellStyle = params.cellStyle || 'arrow';
-  const fgMode = params.arrowColorMode || 'auto-contrast';
+  const isTypo = cellStyle === 'typo';
+  const allowOverflow = isTypo && (params.typoOverflow === 'overflow');
   const customFgRgb = hexToRgb(params.arrowColor || '#16171a');
 
   const op = clamp((layer.opacity ?? 100) / 100, 0, 1);
+  const bgOp = clamp((params.bgOpacity ?? 100) / 100, 0, 1);
   const blend = layer.blendMode || 'source-over';
+  const charBlend = (isTypo && params.typoCharBlend && params.typoCharBlend !== 'source-over')
+    ? params.typoCharBlend
+    : blend;
 
-  ctx.save();
-  ctx.globalAlpha = op;
-  ctx.globalCompositeOperation = blend;
-
+  // Predpočet geometrie a farieb všetkých buniek pre 2-priechodový render (podpora overflow cez mriežku!)
+  const items = new Array(totalCells);
   for (let k = 0; k < totalCells; k++) {
-    const cell = meta.cells[k];
-
     let col, row;
     if (readOrder === 'snake') {
       row = Math.floor(k / cols);
@@ -980,47 +1168,80 @@ export function drawMatrixLayerToCtx(ctx, W, H, trackOrPoints, layer, showFooter
       col = k % cols;
     }
 
-    // Presné zaokrúhlenie spoločných hrán susedných štvorčekov -> NULOVÉ medzery a švy v akomkoľvek DPI
     const x0 = Math.round(originX + col * cellSize);
     const x1 = Math.round(originX + (col + 1) * cellSize);
     const y0 = Math.round(originY + row * cellSize);
     const y1 = Math.round(originY + (row + 1) * cellSize);
     const cw = Math.max(1, x1 - x0);
     const ch = Math.max(1, y1 - y0);
-    const cx = x0 + cw * 0.5;
-    const cy = y0 + ch * 0.5;
-    const S = Math.min(cw, ch);
 
-    // 1. Pozadie štvorčeka riadené GPX metrikou
     const tCol = cellColorsT[k];
     const bgRgb = sampleColorStops(stops, enabledStops, tCol, false);
     const bgR = Math.round(bgRgb[0]);
     const bgG = Math.round(bgRgb[1]);
     const bgB = Math.round(bgRgb[2]);
 
-    ctx.fillStyle = `rgb(${bgR},${bgG},${bgB})`;
-    ctx.fillRect(x0, y0, cw, ch);
-
-    // 2. Farba popredia (šípka / horizont / klin) s presným WCAG auto-kontrastom
-    const fgRgb = resolveForegroundRgb([bgR, bgG, bgB], fgMode, customFgRgb, stops, enabledStops, tCol);
-    const fgFill = `rgb(${Math.round(fgRgb[0])},${Math.round(fgRgb[1])},${Math.round(fgRgb[2])})`;
-
-    // 3. Geometria bunky orezaná presne na hranice štvorčeka
-    ctx.save();
-    ctx.beginPath();
-    ctx.rect(x0, y0, cw, ch);
-    ctx.clip();
-
-    if (cellStyle === 'horizon') {
-      drawHorizonGlyph(ctx, cx, cy, S, cell, params, fgFill);
-    } else if (cellStyle === 'corner-wedge') {
-      drawCornerWedgeGlyph(ctx, x0, y0, cw, ch, cell, params, fgFill);
-    } else if (cellStyle === 'dart') {
-      drawDartGlyph(ctx, cx, cy, S, cell, params, fgFill);
-    } else if (cellStyle === 'dots') {
-      drawDotsGlyph(ctx, cx, cy, S, cell, params, fgFill);
+    let fgRgb;
+    if (useFgTelemetry) {
+      fgRgb = sampleColorStops(fgStops, fgEnabledStops, fgColorsT[k], false);
     } else {
-      drawArrowGlyph(ctx, cx, cy, S, cell, params, fgFill);
+      fgRgb = resolveForegroundRgb([bgR, bgG, bgB], fgMode, customFgRgb, stops, enabledStops, tCol);
+    }
+
+    items[k] = {
+      x0, y0, cw, ch,
+      cx: x0 + cw * 0.5,
+      cy: y0 + ch * 0.5,
+      S: Math.min(cw, ch),
+      bgFill: `rgb(${bgR},${bgG},${bgB})`,
+      fgFill: `rgb(${Math.round(fgRgb[0])},${Math.round(fgRgb[1])},${Math.round(fgRgb[2])})`
+    };
+  }
+
+  ctx.save();
+
+  // PRIECHOD 1: Pozadia všetkých štvorčekov (voliteľné krytie `bgOpacity` 0–100 %)
+  if (bgOp > 0.002) {
+    ctx.globalAlpha = op * bgOp;
+    ctx.globalCompositeOperation = blend;
+    for (let k = 0; k < totalCells; k++) {
+      const it = items[k];
+      ctx.fillStyle = it.bgFill;
+      ctx.fillRect(it.x0, it.y0, it.cw, it.ch);
+    }
+  }
+
+  // PRIECHOD 2: Samotná grafika / typografia (pri `typoOverflow === 'overflow'` preteká cez celú mriežku!)
+  const fontStack = isTypo ? resolveMatrixFontStack(params) : '';
+  const charList = isTypo ? buildTypoCharList(params) : null;
+  const capOffsetCache = isTypo ? new Map() : null;
+
+  ctx.globalAlpha = op;
+  ctx.globalCompositeOperation = charBlend;
+
+  for (let k = 0; k < totalCells; k++) {
+    const it = items[k];
+    const cell = meta.cells[k];
+
+    ctx.save();
+    if (!allowOverflow) {
+      ctx.beginPath();
+      ctx.rect(it.x0, it.y0, it.cw, it.ch);
+      ctx.clip();
+    }
+
+    if (isTypo) {
+      drawTypoGlyph(ctx, it.cx, it.cy, it.S, cell, k, params, it.fgFill, fontStack, charList, capOffsetCache);
+    } else if (cellStyle === 'horizon') {
+      drawHorizonGlyph(ctx, it.cx, it.cy, it.S, cell, params, it.fgFill);
+    } else if (cellStyle === 'corner-wedge') {
+      drawCornerWedgeGlyph(ctx, it.x0, it.y0, it.cw, it.ch, cell, params, it.fgFill);
+    } else if (cellStyle === 'dart') {
+      drawDartGlyph(ctx, it.cx, it.cy, it.S, cell, params, it.fgFill);
+    } else if (cellStyle === 'dots') {
+      drawDotsGlyph(ctx, it.cx, it.cy, it.S, cell, params, it.fgFill);
+    } else {
+      drawArrowGlyph(ctx, it.cx, it.cy, it.S, cell, params, it.fgFill);
     }
 
     ctx.restore();
